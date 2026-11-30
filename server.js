@@ -20,8 +20,10 @@ const budgetRouterFactory = require("./budget");
 const { canReadTraining, canManageTraining, countsByCourse, normalizeEnrollment } = require("./lib/training-integrity");
 const { assertFieldOrder } = require("./lib/field-order-guard");
 const { saveRejectInfo, snapshotIntendedRecord, findSilentRejections } = require("./lib/save-feedback");
-const { computeStockValuation } = require("./lib/stock-valuation");
+const { computeStockValuation, computeLocationValuation } = require("./lib/stock-valuation");
 const mailer = require("./lib/mailer");
+const PayslipCalc = require("./public/payslip-calc.js");
+const { renderPayslipPdf } = require("./lib/payslip-pdf");
 const { retryDelays, nextOutboxState, SENDING_LEASE_MS, ownsOutboxClaim } = require("./lib/webhook-outbox");
 const { trackedFields, takePreImage, diffRevisions, KEEP_PER_RECORD, capSnapshot, EMPLOYEE_AUTH_FIELDS } = require("./lib/record-revisions");
 
@@ -709,6 +711,8 @@ function filterDataForRole(data, auth) {
   // 근로계약은 본인 계약 중 발송된 것(작성중 제외)만 보인다. 관리자는 전체.
   // 퇴직 면담은 관리자만 본다(퇴직 사유·불만 등 민감 기록).
   if (auth.role !== "admin" && Array.isArray(out.exitInterviews)) out.exitInterviews = [];
+  // 연차 촉진 안내 발송 기록은 관리자만 본다(서버가 직접 쓰는 기록, 클라이언트는 쓰지 않는다).
+  if (auth.role !== "admin" && Array.isArray(out.leavePromotionNotices)) out.leavePromotionNotices = [];
   if (auth.role !== "admin" && Array.isArray(out.laborContracts)) {
     out.laborContracts = out.laborContracts.filter(c => c && String(c.empId) === myId && c.status !== "draft");
   }
@@ -1733,6 +1737,7 @@ const _WRITE_GATED_FIELDS = {
   laborContracts: { roles: ["admin"], pageIds: ["labor-contracts", "my-contracts"], ownField: "empId" },
   // 퇴직 면담 — 퇴직 사유·불만 등 민감한 면담 기록. 관리자 전용(조회도 filterDataForRole에서 차단).
   exitInterviews: { roles: ["admin"], pageIds: "exit-interviews" },
+  leavePromotionNotices: { roles: ["admin"], pageIds: "leave-mgmt" },
 };
 // menuPerms(개인별로 끈 메뉴) 확장 — 위 role 기반 승인/게이팅과 별개로, 관리자가 특정 직원의
 // 해당 화면 메뉴 자체를 꺼뒀다면 role상 자격이 있어도(예: admin, 또는 그 부서의 director) 그
@@ -2559,6 +2564,52 @@ function _validateFieldValues(field, rec, storedList) {
     if (rec.type !== "kpi" && rec.type !== "comp") return false;
     const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
     if (!reason || reason.length > 300) return false;
+  } else if (field === "successionPlans") {
+    // 핵심직무 승계계획: 계획 유형·중요도·위험도 enum, 제목 필수, 후보 준비도 enum.
+    if (typeof rec.title !== "string" || !rec.title.trim() || rec.title.length > 120) return false;
+    if (!["position", "job", "incumbent"].includes(rec.planType || "position")) return false;
+    if (!["high", "medium", "low"].includes(rec.criticality || "high")) return false;
+    if (!["high", "medium", "low"].includes(rec.riskOfLoss || "medium")) return false;
+    if (!["high", "medium", "low"].includes(rec.impactOfLoss || "medium")) return false;
+    if (!["active", "inactive"].includes(rec.status || "active")) return false;
+    if (rec.targetDate && !_validCalendarDate(rec.targetDate)) return false;
+    if (rec.candidates != null) {
+      if (!Array.isArray(rec.candidates) || rec.candidates.length > 50) return false;
+      for (const c of rec.candidates) {
+        if (!c || !c.empId) return false;
+        if (!["ready_now", "years_1_2", "years_3_plus"].includes(c.readiness || "years_3_plus")) return false;
+        if (!["high", "medium", "low"].includes(c.riskOfLoss || "medium")) return false;
+        if (c.rank != null && (!Number.isInteger(Number(c.rank)) || Number(c.rank) < 1 || Number(c.rank) > 50)) return false;
+      }
+    }
+  } else if (field === "jobSkillProfiles") {
+    // 직무별 요구 스킬: 수준 1~5 정수, 가중치 0 초과 10 이하, 스킬명 중복 금지.
+    if (typeof rec.title !== "string" || !rec.title.trim() || rec.title.length > 120) return false;
+    if (!["active", "inactive"].includes(rec.status || "active")) return false;
+    if (!Array.isArray(rec.skills) || rec.skills.length < 1 || rec.skills.length > 100) return false;
+    const names = new Set();
+    for (const sk of rec.skills) {
+      if (!sk || typeof sk.name !== "string" || !sk.name.trim() || sk.name.length > 80) return false;
+      if (!Number.isInteger(Number(sk.level)) || Number(sk.level) < 1 || Number(sk.level) > 5) return false;
+      const w = sk.weight == null ? 1 : Number(sk.weight);
+      if (!Number.isFinite(w) || w <= 0 || w > 10) return false;
+      const key = sk.name.trim().toLowerCase();
+      if (names.has(key)) return false;
+      names.add(key);
+    }
+  } else if (field === "employeeSkillProfiles") {
+    // 직원 검증 스킬: 대상 직원 필수, 수준 1~5 정수, 스킬명 중복 금지, 근거 길이 제한.
+    if (!rec.empId) return false;
+    if (!Array.isArray(rec.skills) || rec.skills.length < 1 || rec.skills.length > 100) return false;
+    const names = new Set();
+    for (const sk of rec.skills) {
+      if (!sk || typeof sk.name !== "string" || !sk.name.trim() || sk.name.length > 80) return false;
+      if (!Number.isInteger(Number(sk.level)) || Number(sk.level) < 1 || Number(sk.level) > 5) return false;
+      if (sk.evidence != null && (typeof sk.evidence !== "string" || sk.evidence.length > 300)) return false;
+      const key = sk.name.trim().toLowerCase();
+      if (names.has(key)) return false;
+      names.add(key);
+    }
   } else if (field === "okrObjectives") {
     // OKR(Epic C): 핵심지표(KR)의 targetValue/currentValue는 진행률(currentValue/targetValue)
     // 계산에 직접 쓰이므로 숫자 범위를 검증한다. 댓글·첨부파일도 개수 상한을 둔다.
@@ -2692,6 +2743,13 @@ function _validateFieldValues(field, rec, storedList) {
     if (rec.signatureData) {
       if (typeof rec.signatureData !== "string" || rec.signatureData.length > 150000 || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(rec.signatureData)) return false;
     }
+  } else if (field === "leavePromotionNotices") {
+    // 발송 기록: 연도·차수(1 또는 2)·직원 id·발송 시각이 모두 맞아야 한다.
+    const yr = Number(rec.year);
+    if (!Number.isInteger(yr) || yr < 2000 || yr > 2100) return false;
+    if (![1, 2].includes(Number(rec.round))) return false;
+    if (String(rec.empId ?? "").trim() === "") return false;
+    if (typeof rec.sentAt !== "string" || Number.isNaN(Date.parse(rec.sentAt))) return false;
   } else if (field === "exitInterviews") {
     if (String(rec.empId ?? "").trim() === "") return false;
     if (!["scheduled", "done"].includes(rec.status)) return false;
@@ -5410,6 +5468,56 @@ app.get("/readyz", async (req, res) => {
 });
 
 // GET /data
+// 급여 명세서 PDF — 서버가 같은 계산식(public/payslip-calc.js)으로 금액을 만들어 PDF를 낸다.
+// 본인 명세서는 메뉴 권한 "payslip", 타인 명세서는 관리자 + "payroll-mgmt"만 받을 수 있다.
+// 저장된 명세서(확정 등)가 있으면 그 값을, 없으면 현재 설정·근태·수당으로 계산한 값을 쓴다.
+app.get("/api/payroll/payslip.pdf", async (req, res) => {
+  if (!requireAuth(req, res)) return;
+  const year = Number(req.query.year), month = Number(req.query.month);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+    return res.status(400).json({ ok: false, message: "연도와 월을 확인해주세요." });
+  }
+  const empId = req.query.empId != null && req.query.empId !== "" ? String(req.query.empId) : String(req.auth.empId ?? "");
+  if (!empId) return res.status(400).json({ ok: false, message: "직원을 지정해주세요." });
+  const isSelf = req.auth.empId != null && String(req.auth.empId) === empId;
+  if (isSelf) {
+    if (!requirePage(req, res, "payslip")) return;
+  } else {
+    if (req.auth.role !== "admin") return res.status(403).json({ ok: false, message: "본인 명세서만 조회할 수 있습니다." });
+    if (!requirePage(req, res, "payroll-mgmt")) return;
+  }
+  try {
+    const data = await loadData(req.auth.companyId || null);
+    const emp = (data.employees || []).find(e => String(e.id) === empId);
+    if (!emp) return res.status(404).json({ ok: false, message: "직원 정보를 찾을 수 없습니다." });
+    const ctx = {
+      settings: data.settings || {},
+      payrollAdjustments: data.payrollAdjustments || [],
+      overtimeRequests: data.overtimeRequests || [],
+      wageGarnishments: data.wageGarnishments || [],
+      attendanceRecords: data.attendanceRecords || [],
+    };
+    const fresh = PayslipCalc.calcStandardPayslip(emp, year, month, ctx);
+    let slip = (data.payslips || []).find(p => String(p.empId) === empId && p.year === year && p.month === month);
+    if (!slip) slip = fresh;
+    else if (slip.hourlyWage == null) {
+      // 근무시간 필드가 없는 예전 저장본은 계산값으로 보충한다(클라이언트 _ensurePayslipHourFields와 동일).
+      slip = { ...slip, standardMonthlyHours: fresh.standardMonthlyHours, hourlyWage: fresh.hourlyWage, overtimeHourlyWage: fresh.overtimeHourlyWage,
+        stdDailyHours: fresh.stdDailyHours, regularHours: fresh.regularHours, overtimeHours: fresh.overtimeHours, overtimeAllowance: fresh.overtimeAllowance };
+    }
+    const pdf = await renderPayslipPdf({ slip, emp, companyName: (data.settings || {}).companyName || "" });
+    const safeName = String(emp.name || "직원").replace(/[\\/:*?"<>|\r\n]/g, "_");
+    const filename = `급여명세서_${safeName}_${year}-${String(month).padStart(2, "0")}.pdf`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(pdf);
+  } catch (e) {
+    console.error("[payslip-pdf]", e);
+    res.status(500).json({ ok: false, message: "급여명세서 PDF를 만들지 못했습니다." });
+  }
+});
+
 app.get("/data", async (req, res) => {
   if (!requireAuth(req, res)) return;
   try {
@@ -7731,6 +7839,98 @@ async function _runHrScheduler() {
   } finally { _hrSchedulerRunning = false; }
   return total;
 }
+// 연차 사용촉진 안내 메일(근로기준법 제61조 통보 기간: 1차 7/1~7/10, 2차 11/1~11/10).
+// 회사가 설정(settings.leavePromotionMail.enabled)으로 켠 경우에만, 통보 기간 중 잔여 연차가 남은
+// 재직자에게 SMTP로 한 번씩 보낸다. 발송한 사람은 leavePromotionNotices에 기록해 같은 연도·차수에
+// 다시 보내지 않는다(보내기 실패 시 기록하지 않아 다음 주기에 재시도). 메일 서버가 없으면 아무것도 하지 않는다.
+const LEAVE_PROMOTION_MAX_PER_RUN = 300;
+function _leavePromotionToday() {
+  // 테스트 전용 날짜 고정(운영 환경에서는 무시한다).
+  const forced = process.env.NODE_ENV !== "production" ? process.env.LEAVE_PROMOTION_TEST_DATE : "";
+  if (forced && /^\d{4}-\d{2}-\d{2}$/.test(forced)) return forced;
+  return _kstToday();
+}
+function _leavePromotionMailText(t) {
+  const round = t.round === 1 ? "1차(7월)" : "2차(11월)";
+  const link = process.env.APP_BASE_URL ? `\n\n접속 주소: ${process.env.APP_BASE_URL}` : "";
+  return `${t.name || "직원"}님, ${t.year}년도 미사용 연차가 ${t.remain}일 남아 있습니다.\n` +
+    `근로기준법 제61조에 따른 연차 사용촉진 ${round} 통보 기간입니다. 시스템의 "연차 관리" 화면에서 ` +
+    `사용 계획을 세워 주세요. 미사용 연차는 연말에 소멸될 수 있습니다.${link}\n\n※ 본 메일은 자동 발송되었습니다.`;
+}
+async function _sendLeavePromotionForCompany(companyId) {
+  const { promotionWindow, computeLeavePromotionTargets } = require("./lib/leave-promotion");
+  const today = _leavePromotionToday();
+  if (!promotionWindow(today)) return 0;
+  if (!mailer.getMailConfig().configured) return 0;
+  const stored = await loadData(companyId);
+  if (stored.settings?.leavePromotionMail?.enabled !== true) return 0;
+  const sent = new Set((stored.leavePromotionNotices || []).map(n => n.id));
+  const targets = computeLeavePromotionTargets(stored.employees || [], stored.approvalDocs || [], today)
+    .filter(t => !sent.has(t.noticeId) && mailer.isValidEmail(t.email))
+    .slice(0, LEAVE_PROMOTION_MAX_PER_RUN);
+  if (!targets.length) return 0;
+  const notices = [];
+  let consecutiveFailures = 0;
+  for (const t of targets) {
+    try {
+      const year = t.year;
+      await mailer.sendMail({
+        to: t.email,
+        subject: `[HR 시스템] 연차 사용촉진 ${t.round === 1 ? "1차" : "2차"} 안내 (${year}년 잔여 ${t.remain}일)`,
+        text: _leavePromotionMailText(t),
+      });
+      notices.push({ id: t.noticeId, year, round: t.round, empId: t.empId, remain: t.remain, sentAt: new Date().toISOString() });
+      consecutiveFailures = 0;
+    } catch (e) {
+      consecutiveFailures++;
+      console.warn("[leave-promotion] 메일 발송 실패:", e.message);
+      // 메일 서버 장애로 보이면(연속 3건 실패) 이번 주기는 중단한다 — 나머지는 다음 주기에 재시도.
+      if (consecutiveFailures >= 3) break;
+    }
+  }
+  if (!notices.length) return 0;
+  const actor = { role: "admin", empId: null };
+  await _withSaveLock(() => _withDistributedSaveLock(companyId, async client => {
+    if (client) {
+      await client.query("BEGIN");
+      try {
+        const eligible = await client.query("SELECT id FROM companies WHERE id = $1 AND status <> 'suspended' FOR SHARE", [companyId]);
+        if (!eligible.rowCount) { await client.query("ROLLBACK"); return; }
+        await _persistDataLocked({ leavePromotionNotices: notices }, "system:leave-promotion", companyId, actor, client);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    } else {
+      await _persistDataLocked({ leavePromotionNotices: notices }, "system:leave-promotion", companyId, actor);
+    }
+  }));
+  return notices.length;
+}
+let _leavePromotionRunning = false;
+async function _runLeavePromotionNotices() {
+  if (_leavePromotionRunning) return 0;
+  if (!require("./lib/leave-promotion").promotionWindow(_leavePromotionToday())) return 0;
+  _leavePromotionRunning = true;
+  let total = 0;
+  try {
+    const companyIds = USE_JSON_FILE ? [null]
+      // 메일 설정을 켠 회사만 대상으로 한다(정지된 회사는 제외). 통보 기간이 아닐 때는 위에서 바로 끝난다.
+      : (await pool.query(
+          `SELECT c.id FROM companies c
+            WHERE c.status <> 'suspended'
+              AND EXISTS (SELECT 1 FROM app_singletons s
+                           WHERE s.company_id = c.id AND s.key = 'settings'
+                             AND s.data->'leavePromotionMail'->>'enabled' = 'true')`
+        )).rows.map(r => r.id);
+    for (const companyId of companyIds) {
+      try { total += await _sendLeavePromotionForCompany(companyId); }
+      catch (e) { console.warn("[leave-promotion] 연차 촉진 메일 처리 실패:", e.message); }
+    }
+  } finally { _leavePromotionRunning = false; }
+  return total;
+}
 async function _processWebhookOutbox() {
   if (_outboxWorkerRunning) return;
   _outboxWorkerRunning = true;
@@ -10009,13 +10209,14 @@ function _addYearsStr(dateStr, k) {
 // pool.connect()를 또 호출하면(동시 요청이 많을 때 잠금 대기자들이 커넥션 풀을 다 점유해)
 // 커넥션 풀 고갈로 데드락에 준하는 상태에 빠질 수 있어, 이 경우 BEGIN/COMMIT/release는
 // 호출부 책임으로 남기고 여기서는 쿼리만 실행한다.
-async function _issuePostedVoucher(companyId, { date, description, partnerId, partner, lines, user, category }, externalClient) {
+async function _issuePostedVoucher(companyId, { date, description, partnerId, partner, lines, user, category, meta }, externalClient) {
   const accounts = await _getAccountsList(companyId, externalClient);
   const err = _validateVoucherLines(lines, accounts);
   if (err) throw Object.assign(new Error(err), { statusCode: 400 });
   const debitSum = _round2(lines.reduce((s, l) => s + (Number(l.debit) || 0), 0));
   const year = new Date(date).getFullYear();
   const baseVoucher = {
+    ...(meta && typeof meta === "object" ? meta : {}), // 출처 표식(예: source:"stock_valuation") — 아래 핵심 필드가 항상 우선한다
     id: `v_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     date, description: description || "", partner: partner || "", partnerId: partnerId || null,
     category: _normalizeVoucherCategory(category),
@@ -12107,24 +12308,109 @@ app.get("/api/erp/stock/ledger", async (req, res) => {
   } catch (e) { res.status(500).json({ ok: false, message: _safeErrMsg(e) }); }
 });
 
+// 재고평가 입력(원장·품목·창고 이름)을 읽는다 — 조회와 전표 발행이 같은 데이터를 쓴다.
+async function _loadErpValuationInputs(companyId) {
+  if (USE_JSON_FILE) {
+    return { ledger: _fileErp.stockLedger, items: _fileErp.items, locations: _fileErp.locations };
+  }
+  const led = await pool.query("SELECT data, created_at FROM erp_stock_ledger WHERE company_id = $1 ORDER BY created_at, id", [companyId]);
+  const ledger = led.rows.map(r => ({ ...r.data, createdAt: r.data.createdAt || r.created_at.toISOString() }));
+  const it = await pool.query("SELECT id, data FROM erp_items WHERE company_id = $1", [companyId]);
+  const loc = await pool.query("SELECT id, data FROM erp_locations WHERE company_id = $1", [companyId]);
+  return { ledger, items: it.rows.map(r => ({ ...r.data, id: r.id })), locations: loc.rows.map(r => ({ ...r.data, id: r.id })) };
+}
+function _erpLocationNameMap(locations) {
+  const names = {};
+  (locations || []).forEach(l => { names[String(l.id)] = l.name || ""; });
+  return names;
+}
+
 // 재고평가: 품목별 재고 금액을 이동평균·FIFO 두 방식으로 함께 계산한다(참고용 즉석 계산, 저장 안 함).
+// ?by=location 이면 창고(위치)별 평가(`byLocation`)를 함께 돌려준다.
 app.get("/api/erp/stock/valuation", async (req, res) => {
   if (!requireAdmin(req, res)) return;
   if (!requirePage(req, res, "inv-stock")) return;
   try {
     const asOf = String(req.query.asOf || "");
     if (asOf && !_isValidDateStr(asOf)) return res.status(400).json({ ok: false, message: "기준일은 YYYY-MM-DD 형식의 실제 날짜여야 합니다." });
-    let ledger, items;
-    if (USE_JSON_FILE) {
-      ledger = _fileErp.stockLedger; items = _fileErp.items;
-    } else {
-      const led = await pool.query("SELECT data, created_at FROM erp_stock_ledger WHERE company_id = $1 ORDER BY created_at, id", [req.auth.companyId]);
-      ledger = led.rows.map(r => ({ ...r.data, createdAt: r.data.createdAt || r.created_at.toISOString() }));
-      const it = await pool.query("SELECT id, data FROM erp_items WHERE company_id = $1", [req.auth.companyId]);
-      items = it.rows.map(r => ({ ...r.data, id: r.id }));
+    const { ledger, items, locations } = await _loadErpValuationInputs(req.auth.companyId);
+    const body = { ok: true, ...computeStockValuation(ledger, items, { asOf }) };
+    if (String(req.query.by || "") === "location") {
+      body.byLocation = computeLocationValuation(ledger, items, { asOf, locationNames: _erpLocationNameMap(locations) });
     }
-    res.json({ ok: true, ...computeStockValuation(ledger, items, { asOf }) });
+    res.json(body);
   } catch (e) { res.status(500).json({ ok: false, message: _safeErrMsg(e) }); }
+});
+
+// 재고평가 회계 반영: 기준일의 평가 금액과 "직전에 반영한 평가 금액"의 차이를 재고자산 조정 전표로
+// 발행한다. 재고 입출고는 회계 전표로 자동 분개되지 않으므로, 이 전표는 평가 결과를 장부 재고자산
+// 계정에 맞추는 결산 조정 한 건이다. 같은 방식·기준일은 한 번만 반영할 수 있고, 이미 더 늦은 기준일의
+// 반영이 있으면 거절한다(순서가 뒤집히면 차이 계산이 틀어진다). 취소(void)된 전표는 없던 것으로 본다.
+const _stockValuationPostInFlight = new Set();
+function _planStockValuationVoucher(existingVouchers, { asOf, method, total }) {
+  const mine = existingVouchers.filter(v => v && v.source === "stock_valuation" && v.status !== "void" && v.valuation && v.valuation.method === method);
+  if (mine.some(v => v.valuation.asOf === asOf)) return { status: 409, code: "STOCK_VALUATION_ALREADY_POSTED", message: "같은 기준일·방식의 재고평가 전표가 이미 있습니다. 필요하면 해당 전표를 취소한 뒤 다시 발행하세요." };
+  if (mine.some(v => String(v.valuation.asOf) > asOf)) return { status: 409, code: "STOCK_VALUATION_LATER_EXISTS", message: "더 늦은 기준일의 재고평가 전표가 이미 있어 이 기준일은 발행할 수 없습니다." };
+  const prev = mine.slice().sort((a, b) => String(b.valuation.asOf).localeCompare(String(a.valuation.asOf)))[0];
+  const previousValue = prev ? Number(prev.valuation.totalValue) || 0 : 0;
+  const delta = _round2(total - previousValue);
+  if (!delta) return { status: 400, code: "STOCK_VALUATION_NO_DELTA", message: "직전에 반영한 평가 금액과 같아 조정할 금액이 없습니다." };
+  return { previousValue, delta };
+}
+app.post("/api/erp/stock/valuation/post-voucher", async (req, res) => {
+  const lockKey = `${req.auth?.companyId || "_"}`;
+  let locked = false;
+  try {
+    if (!requireAdmin(req, res)) return;
+    if (!requirePage(req, res, "inv-stock")) return;
+    if (!requireFeature(req, res, "acct")) return;
+    if (!requirePage(req, res, "acct-vouchers")) return;
+    const companyId = req.auth.companyId || null;
+    const { asOf, method, inventoryAccountId, adjustmentAccountId } = req.body || {};
+    if (!_isValidDateStr(String(asOf || ""))) return res.status(400).json({ ok: false, message: "기준일은 YYYY-MM-DD 형식의 실제 날짜여야 합니다." });
+    if (!["avg", "fifo"].includes(method)) return res.status(400).json({ ok: false, message: "평가 방식은 avg(이동평균) 또는 fifo 중 하나여야 합니다." });
+    if (!inventoryAccountId || !adjustmentAccountId || String(inventoryAccountId) === String(adjustmentAccountId)) {
+      return res.status(400).json({ ok: false, message: "재고자산 계정과 평가손익 계정을 서로 다르게 선택하세요." });
+    }
+    const { ledger, items } = await _loadErpValuationInputs(companyId);
+    const total = computeStockValuation(ledger, items, { asOf }).totals[method];
+    const user = _authenticatedDisplayName(req.auth, null);
+    const issue = async (plan, client) => {
+      const amount = Math.abs(plan.delta);
+      const up = plan.delta > 0;
+      return _issuePostedVoucher(companyId, {
+        date: asOf,
+        description: `재고자산 평가 조정 (${method === "avg" ? "이동평균" : "FIFO"}, ${asOf})`,
+        lines: [
+          { accountId: up ? inventoryAccountId : adjustmentAccountId, debit: amount, credit: 0 },
+          { accountId: up ? adjustmentAccountId : inventoryAccountId, debit: 0, credit: amount },
+        ],
+        user, category: "adjustment",
+        meta: { source: "stock_valuation", valuation: { asOf, method, totalValue: total, previousValue: plan.previousValue, delta: plan.delta } },
+      }, client);
+    };
+    if (USE_JSON_FILE) {
+      if (_stockValuationPostInFlight.has(lockKey)) return res.status(409).json({ ok: false, message: "다른 재고평가 전표 발행이 처리 중입니다. 잠시 후 다시 시도하세요." });
+      _stockValuationPostInFlight.add(lockKey); locked = true;
+      const plan = _planStockValuationVoucher(_fileAccounting.vouchers, { asOf, method, total });
+      if (plan.status) return res.status(plan.status).json({ ok: false, code: plan.code, message: plan.message });
+      const voucher = await issue(plan);
+      return res.json({ ok: true, voucher, valuation: voucher.valuation });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`stockval:${companyId}`]);
+      const { rows } = await client.query(
+        "SELECT data FROM vouchers WHERE company_id = $1 AND data->>'source' = 'stock_valuation'", [companyId]);
+      const plan = _planStockValuationVoucher(rows.map(r => r.data), { asOf, method, total });
+      if (plan.status) { await client.query("ROLLBACK"); return res.status(plan.status).json({ ok: false, code: plan.code, message: plan.message }); }
+      const voucher = await issue(plan, client);
+      await client.query("COMMIT");
+      res.json({ ok: true, voucher, valuation: voucher.valuation });
+    } catch (e) { await client.query("ROLLBACK").catch(() => {}); throw e; } finally { client.release(); }
+  } catch (e) { if (!res.headersSent) res.status(e.statusCode || 500).json({ ok: false, message: e.statusCode ? e.message : _safeErrMsg(e) }); }
+  finally { if (locked) _stockValuationPostInFlight.delete(lockKey); }
 });
 
 app.post("/api/erp/stock/adjust", async (req, res) => {
@@ -15576,6 +15862,7 @@ initDB()
     // 예약발령 워커: 발령일이 도래한 예약 인사발령을 접속자 없이도 반영한다.
     setTimeout(() => { _runHrScheduler().catch(() => {}); }, 5000).unref();
     setInterval(() => { _runHrScheduler().catch(() => {}); }, HR_SCHEDULER_POLL_MS).unref();
+    setInterval(() => { _runLeavePromotionNotices().catch(() => {}); }, HR_SCHEDULER_POLL_MS).unref();
     server.on("error", (err) => {
       if (err.code === "EADDRINUSE") {
         console.error(`\n[오류] 포트 ${PORT}가 이미 사용 중입니다.`);

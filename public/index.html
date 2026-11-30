@@ -633,6 +633,7 @@ button,a,[role=button]{touch-action:manipulation}
 <body>
 <div id="sidebar-overlay" onclick="closeSidebar()" aria-hidden="true"></div>
 <div id="app"></div>
+<script src="/payslip-calc.js"></script>
 <script>
 // ============================================================================
 // 목차 — 인사평가·인사·회계·ERP·전자결재 통합 시스템(HR/KPI/ERP SPA) 클라이언트
@@ -9730,7 +9731,7 @@ function openRetireModal(id){
   </div>
   <div class="modal-foot"><button class="btn btn-secondary" onclick="closeModal()">취소</button><button class="btn btn-danger" onclick="submitRetire(${id})">퇴직 처리</button></div></div>`);
 }
-function submitRetire(id){
+async function submitRetire(id){
   const date=$("#rt-date")?.value,reason=$("#rt-reason")?.value;
   if(!date||!reason){showToast("퇴직일과 사유를 입력하세요.","error");return;}
   const note=$("#rt-note")?.value.trim()||"";
@@ -9745,6 +9746,13 @@ function submitRetire(id){
   closeModal();showToast("퇴직 처리가 완료되었습니다.","info");renderHRListTbl();
   if(currentPage==="biz-plan")renderBizPlanPage();
   else if(currentPage==="hr-stats")renderHRStatsPage();
+  // 퇴직 처리 직후 면담 기록으로 바로 이어갈 수 있게 안내(관리자만 이 화면에 접근 가능).
+  // 이미 면담 기록이 있으면 묻지 않는다.
+  if(currentUser.role==="admin"&&!exitInterviews.some(x=>String(x.empId)===String(id))){
+    const emp=getEmp(id);
+    const go=await askConfirmModal({title:"퇴직 면담 기록",message:`${emp?.name||"퇴직자"}님의 퇴직 면담을 지금 기록하시겠습니까?\n나중에 "퇴직 면담" 화면에서도 기록할 수 있습니다.`,confirmText:"지금 기록"});
+    if(go){gotoPage("exit-interviews");openExitInterviewModal(null,String(id));}
+  }
 }
 // 퇴직자에 대한 미결 참조를 정리 — 퇴직 이후에도 결재 위임이 계속 대결자로 치환되거나,
 // 승인 시 급여에 반영될 수 있는 초과근무/경비 건이 그대로 남는 것을 방지
@@ -9826,7 +9834,9 @@ async function submitHRForm(){
     const cr=await serverRequest("POST",`/api/recruit/candidates/${convertingCandId}/convert`,{employeeId:newEmp.id});
     if(cr?.ok){
       const idx=recruitCandidates.findIndex(c=>c.id===convertingCandId);if(idx>=0)recruitCandidates[idx]=cr.candidate;
-      showToast(`${newEmp.name} 님이 등록되고, 지원자 상태가 "입사"로 전환되었습니다.`,"success");
+      const obStarted=_autoStartOnboardingForHire(newEmp,convertingCandId);
+      if(obStarted)await _doSave(true).catch(()=>{});
+      showToast(`${newEmp.name} 님이 등록되고, 지원자 상태가 "입사"로 전환되었습니다.${obStarted?" 온보딩 절차도 자동으로 시작했습니다.":""}`,"success");
     }else{
       showToast(`${newEmp.name} 님(사번 ${newEmp.empNo})은 등록되었으나 지원자 상태 전환에 실패했습니다: ${cr?.message||"알 수 없는 오류"} — 지원자 관리 화면에서 직접 확인해주세요.`,"error");
     }
@@ -10111,10 +10121,21 @@ function openEmpDetail(id){
     </div>`:""}
     ${canViewPrivate?_employeeLinkedProfileHtml(e,settings.evalYear):""}
     ${eduHistHtml}${customHtml}${leaveHtml}${hrHistHtml}
+    ${_exitInterviewDetailHtml(e)}
     ${canViewPrivate?buildSalaryHistorySection(e.id):""}
     ${buildKpiHistorySection(e.id)}
   </div>
   <div class="modal-foot"><button class="btn btn-ghost" onclick="printHRPersonnelCard(${e.id})">🪪 인사카드 출력</button><button class="btn btn-ghost" onclick="openDownloadModal(${e.id})">📥 다운로드</button><button class="btn btn-secondary" onclick="closeModal()">닫기</button>${currentUser.role==="admin"?`<button class="btn btn-secondary btn-sm" onclick="closeModal();openEduRegModal(${e.id})">📚 교육 등록</button><button class="btn btn-primary" onclick="closeModal();openEmpEdit(${e.id})">수정</button><button class="btn btn-teal" onclick="closeModal();openPastGradeModal(${e.id})">📊 과거 등급 입력</button>`:""}</div></div>`);
+}
+// 직원 상세의 퇴직 면담 요약 — 퇴직자이고 관리자일 때만(면담 기록은 관리자 전용 컬렉션)
+function _exitInterviewDetailHtml(e){
+  if(e.active!==false||currentUser.role!=="admin")return"";
+  const r=exitInterviews.find(x=>String(x.empId)===String(e.id));
+  const idAttr=r?`'${String(r.id).replace(/'/g,"\\'")}',null`:`null,'${String(e.id).replace(/'/g,"\\'")}'`;
+  const body=r
+    ?`${badge(r.status==="done"?"면담 완료":"면담 예정",r.status==="done"?"green":"orange")} ${h(r.interviewDate||"")} ${h(r.interviewerName||"")}${r.reasonCategory?` · ${h(EXIT_REASONS[r.reasonCategory]||"")}`:""}${r.rehireEligible?` · 재입사 ${h(EXIT_REHIRE[r.rehireEligible]||"")}`:""}`
+    :`<span class="text-gray">기록된 퇴직 면담이 없습니다.</span>`;
+  return`<div class="sec-title mt3">퇴직 면담</div><div style="font-size:12px;padding:5px 0;display:flex;justify-content:space-between;align-items:center;gap:8px"><div>${body}</div><button class="btn btn-secondary btn-sm" onclick="closeModal();gotoPage('exit-interviews');openExitInterviewModal(${idAttr})">${r?"면담 보기·수정":"면담 기록"}</button></div>`;
 }
 // 인사카드 출력 — 인사기록카드(인적사항/학력·경력/인사발령이력/교육·휴직이력)를 A4 한 장
 // 분량의 정식 서식으로 인쇄. printHRLetter()(개별 발령 건 1장)와 달리 이 직원의 전체
@@ -18317,39 +18338,14 @@ function downloadAttDetailCSV(empId){
 }
 
 // ==================== PAYSLIP (급여 명세서) ====================
-function _calcMonthlyWorkHours(empId,year,month){
-  // 일 소정근로시간 = (퇴근-출근) - 휴게 1시간 (근로기준법 기준 8시간 표준)
-  const stdDailyHours=Math.max(1,(settings.workEndHour||18)-(settings.workStartHour||9)-1);
-  const stdDailyMins=stdDailyHours*60;
-  const ym=`${year}-${String(month).padStart(2,"0")}`;
-  let regularMins=0,overtimeMins=0;
-  attendanceRecords.filter(r=>r.empId===empId&&r.date.startsWith(ym)&&r.checkIn&&r.checkOut).forEach(r=>{
-    const [ih,im]=r.checkIn.split(":").map(Number);
-    const [oh,om]=r.checkOut.split(":").map(Number);
-    let mins=(oh*60+om)-(ih*60+im)-60; // 휴게 1시간 차감
-    if(mins<=0)return;
-    regularMins+=Math.min(mins,stdDailyMins);
-    overtimeMins+=Math.max(0,mins-stdDailyMins);
-  });
-  return{stdDailyHours,regularHours:Math.round(regularMins/60*10)/10,overtimeHours:Math.round(overtimeMins/60*10)/10};
+// 급여 계산 본체는 public/payslip-calc.js(서버와 공유)에 있다. 여기서는 현재 화면 상태를 넘기는 얇은 래퍼만 둔다.
+function _payslipCtx(){
+  return{settings,payrollAdjustments,attendanceRecords,
+    overtimeRequests:typeof overtimeRequests!=="undefined"?overtimeRequests:[],
+    wageGarnishments:typeof wageGarnishments!=="undefined"?wageGarnishments:[]};
 }
-const EXECUTIVE_RANKS=["상무","전무","부사장","사장","위원","상근감사"];
-function isExecutiveRank(rank){return EXECUTIVE_RANKS.includes(rank);}
-function _payItemApplies(ci,emp,year,month){
-  if(!ci||ci.enabled===false)return false;
-  const ym=`${year}-${String(month).padStart(2,"0")}`;
-  if(ci.startMonth&&ym<ci.startMonth)return false;
-  if(ci.endMonth&&ym>ci.endMonth)return false;
-  const targetType=ci.targetType||"all",targetValue=String(ci.targetValue||"");
-  if(targetType==="dept")return !!targetValue&&String(emp.dept||"")===targetValue;
-  if(targetType==="team")return !!targetValue&&String(emp.team||"")===targetValue;
-  if(targetType==="rank")return !!targetValue&&String(emp.rank||"")===targetValue;
-  return targetType==="all";
-}
-function _calcPayItemAmount(ci,monthly){
-  const raw=ci.calcType==="monthlyRate"?monthly*(Number(ci.rate)||0)/100:Number(ci.amount)||0;
-  return Math.max(0,Math.round(raw));
-}
+function _calcMonthlyWorkHours(empId,year,month){return PayslipCalc.calcMonthlyWorkHours(empId,year,month,_payslipCtx());}
+function calcStandardPayslip(emp,year,month){return PayslipCalc.calcStandardPayslip(emp,year,month,_payslipCtx());}
 function _buildPayrollAdjustment(input={},existing=null){
   const empId=input.empId??existing?.empId,year=Number(input.year??existing?.year),month=Number(input.month??existing?.month),amount=Number(input.amount??existing?.amount),category=String(input.category??existing?.category??"").trim(),note=String(input.note??existing?.note??"").trim();
   if(String(empId??"").trim()==="")return{record:null,error:"급여 조정 대상 직원이 필요합니다."};
@@ -18360,105 +18356,6 @@ function _buildPayrollAdjustment(input={},existing=null){
   if(note.length>500)return{record:null,error:"급여 조정 비고는 500자 이하로 입력하세요."};
   const now=new Date().toISOString(),source=String(input.source??existing?.source??"manual").trim()||"manual";
   return{record:{...(existing||{}),...input,id:input.id||existing?.id||`payadj-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,empId,year,month,category,amount:Math.round(amount),note,source,taxable:input.taxable??existing?.taxable??true,createdAt:existing?.createdAt||input.createdAt||now,updatedAt:now},error:""};
-}
-// D4(호봉제) — settings.payBasisMode==="step"일 때만 직급×직급연차 기준 월 기본급표에서
-// 값을 찾는다. 표가 없거나 해당 직급 행이 비어있으면 연봉제와 동일한 계산으로 안전하게
-// 폴백(설정 미비로 급여가 0원이 되는 사고를 방지). 호봉이 표의 길이를 넘으면 마지막
-// 호봉 금액을 그대로 적용(실제 호봉제의 "호봉 상한" 관례와 동일).
-function _stepMonthlyBase(emp){
-  const steps=(settings.salaryStepTable||{})[emp.rank];
-  if(!Array.isArray(steps)||!steps.length)return Math.round((emp.salary||0)/12);
-  const idx=Math.min(Math.max(1,Math.round(emp.rankYear||1)),steps.length)-1;
-  return Number(steps[idx])||0;
-}
-function calcStandardPayslip(emp,year,month){
-  const meal=200000;
-  const transportIncluded=100000; // 교통비는 별도 구분 없이 기본급에 포함
-  const isResearchAllowTarget=emp.dept==="R&BD센터"&&emp.position!=="센터장";
-  const researchAllow=isResearchAllowTarget?200000:0;
-  // 연구수당은 현재 연봉 범위 내에서 비과세 항목으로 분리 지급되므로 기본급에서 차감
-  const monthlyBase=settings.payBasisMode==="step"?_stepMonthlyBase(emp):Math.round((emp.salary||0)/12);
-  const monthly=monthlyBase-researchAllow+transportIncluded;
-  const posAllow=emp.position==="팀장"?500000:0;
-  const isExecutive=isExecutiveRank(emp.rank);
-  // 회사별 계산식·대상·적용기간을 통과한 항목만 반영한다. 구버전 항목은 고정액/전체
-  // 대상으로 해석해 기존 데이터와 계산 결과를 유지한다.
-  const customItems=(settings.customPayItems||[]).filter(ci=>_payItemApplies(ci,emp,year,month))
-    .slice().sort((a,b)=>(Number(a.order)||999)-(Number(b.order)||999));
-  const customPayItemsList=customItems.filter(ci=>ci.type==="pay").map(ci=>({label:ci.name,amount:_calcPayItemAmount(ci,monthly),taxable:ci.taxable!==false,sourceId:ci.id}));
-  const customDeductItemsList=customItems.filter(ci=>ci.type==="deduct").map(ci=>({label:ci.name,amount:_calcPayItemAmount(ci,monthly),sourceId:ci.id}));
-  const customPay=customPayItemsList.reduce((s,ci)=>s+ci.amount,0);
-  const customDeduct=customDeductItemsList.reduce((s,ci)=>s+ci.amount,0);
-  // 직원별 급여 조정 항목(경조사비/인센티브/추가금액) — 급여 관리 메뉴에서 입력
-  const empAdjustments=payrollAdjustments.filter(a=>String(a.empId)===String(emp.id)&&a.year===year&&a.month===month);
-  const adjustmentPayItemsList=empAdjustments.filter(a=>Number(a.amount)>0).map(a=>({label:a.category||"급여 조정",amount:Number(a.amount)||0,taxable:a.taxable!==false,sourceId:a.id,source:a.source||"manual",note:a.note||""}));
-  const adjustmentDeductItemsList=empAdjustments.filter(a=>Number(a.amount)<0).map(a=>({label:a.category||"급여 공제",amount:Math.abs(Number(a.amount)||0),sourceId:a.id,source:a.source||"manual",note:a.note||""}));
-  const adjustPay=adjustmentPayItemsList.reduce((s,a)=>s+a.amount,0),adjustDeduct=adjustmentDeductItemsList.reduce((s,a)=>s+a.amount,0);
-  // 시급 및 연장근무 계산 (월 소정근로시간 209시간 기준, 근로기준법) — 임원(상무 이상)은 연장근로수당 미지급
-  const standardMonthlyHours=209;
-  const hourlyWage=Math.round(monthly/standardMonthlyHours);
-  const overtimeHourlyWage=Math.round(hourlyWage*1.5);
-  const {stdDailyHours,regularHours,overtimeHours:rawOvertimeHours}=_calcMonthlyWorkHours(emp.id,year,month);
-  const overtimeHours=isExecutive?0:rawOvertimeHours;
-  const overtimeAllowance=isExecutive?0:Math.round(overtimeHours*overtimeHourlyWage);
-  // 승인된 초과근무 신청(연장 1.5/야간 2.0/휴일 1.5배) — 초과근무 신청 메뉴에서 승인된 건만 반영
-  const monthPrefix=`${year}-${String(month).padStart(2,"0")}`;
-  const otReqs=isExecutive?[]:(typeof overtimeRequests!=="undefined"?overtimeRequests:[]).filter(r=>String(r.empId)===String(emp.id)&&r.status==="approved"&&String(r.date||"").startsWith(monthPrefix));
-  const otReqHours=otReqs.reduce((s,r)=>s+(r.hours||0),0);
-  const otReqAllowance=Math.round(otReqs.reduce((s,r)=>s+(r.hours||0)*hourlyWage*(OT_TYPE_MULT[r.type]||1.5),0));
-  const transport=0;
-  const gross=monthly+meal+researchAllow+posAllow+customPay+overtimeAllowance+otReqAllowance+adjustPay;
-  // 지급 항목 상세 분류 (식대·연구수당은 비과세, 그 외는 과세 — 과세 항목 합계가 4대보험·소득세 산정 기준이 됨)
-  const payItems=[
-    {label:"기본급",amount:monthly,taxable:true},
-    ...(overtimeAllowance>0?[{label:`연장근로수당(${overtimeHours}h)`,amount:overtimeAllowance,taxable:true}]:[]),
-    ...(otReqAllowance>0?[{label:`초과근무수당(신청 ${otReqHours}h)`,amount:otReqAllowance,taxable:true}]:[]),
-    {label:"식대",amount:meal,taxable:false},
-    ...(researchAllow>0?[{label:"연구수당",amount:researchAllow,taxable:false}]:[]),
-    ...(posAllow>0?[{label:"직책수당",amount:posAllow,taxable:true}]:[]),
-    ...customPayItemsList.filter(ci=>ci.amount>0),
-    ...adjustmentPayItemsList,
-  ];
-  const taxableIncome=payItems.filter(it=>it.taxable).reduce((s,it)=>s+it.amount,0);
-  const pension=Math.round(taxableIncome*0.045);
-  const health=Math.round(taxableIncome*0.03545);
-  const care=Math.round(taxableIncome*0.00453);
-  const employ=Math.round(taxableIncome*0.009);
-  let tax=0;
-  if(taxableIncome>=8000000)tax=Math.round(taxableIncome*0.24);
-  else if(taxableIncome>=5000000)tax=Math.round(taxableIncome*0.15);
-  else if(taxableIncome>=3000000)tax=Math.round(taxableIncome*0.06);
-  else tax=Math.round(taxableIncome*0.02);
-  const localTax=Math.round(tax*0.1);
-  const baseTotalDeduct=pension+health+care+employ+tax+localTax+customDeduct+adjustDeduct;
-  // D4(급여압류등록) — 활성 압류명령만 반영. 민사집행법상 압류금지 최저생계비 등 법정
-  // 세부규정은 반영하지 않는 참고용 계산이며, 화면에도 안내 문구로 명시한다.
-  const monthKey=`${year}-${String(month).padStart(2,"0")}`;
-  const activeGarnishments=(typeof wageGarnishments!=="undefined"?wageGarnishments:[]).filter(g=>String(g.empId)===String(emp.id)&&g.status!=="canceled"&&g.status!=="completed"&&(!g.startMonth||monthKey>=g.startMonth)&&(!g.endMonth||monthKey<=g.endMonth));
-  const preGarnishNet=gross-baseTotalDeduct;
-  const garnishDeductItemsList=activeGarnishments.map(g=>({label:`급여압류(${g.caseNumber||g.creditor||"법원명령"})`,amount:g.type==="percentOfNet"?Math.max(0,Math.round(preGarnishNet*(Number(g.rate)||0)/100)):Math.max(0,Math.round(Number(g.amount)||0)),sourceId:g.id}));
-  const garnishDeduct=garnishDeductItemsList.reduce((s,gi)=>s+gi.amount,0);
-  const totalDeduct=baseTotalDeduct+garnishDeduct;
-  const deductItems=[
-    {label:"국민연금 (4.5%)",amount:pension},
-    {label:"건강보험 (3.545%)",amount:health},
-    {label:"장기요양보험 (0.453%)",amount:care},
-    {label:"고용보험 (0.9%)",amount:employ},
-    {label:"소득세",amount:tax},
-    {label:"지방소득세(주민세) (10%)",amount:localTax},
-    ...customDeductItemsList.filter(ci=>ci.amount>0),
-    ...adjustmentDeductItemsList,
-    ...garnishDeductItemsList,
-  ];
-  // id is deterministic (emp+year+month, matching the uniqueness the callers
-  // already enforce via findIndex/find on those 3 fields) — payslips is a
-  // server-side ID_KEYED_LIST_FIELD (merged by `id`); a record with no id is
-  // silently dropped by that merge instead of being kept (see _setAttRec for
-  // the same bug/fix on attendanceRecords).
-  return{id:`payslip-${emp.id}-${year}-${month}`,empId:emp.id,year,month,gross,monthly,meal,transport,researchAllow,posAllow,customPay,customDeduct,adjustPay,adjustDeduct,garnishDeduct,adjustItems:empAdjustments,
-    payItems,deductItems,taxableIncome,
-    standardMonthlyHours,hourlyWage,overtimeHourlyWage,stdDailyHours,regularHours,overtimeHours,overtimeAllowance,
-    pension,health,care,employ,tax,localTax,totalDeduct,netPay:gross-totalDeduct,confirmed:false,confirmedAt:null,updatedAt:new Date().toISOString()};
 }
 function _ensurePayslipHourFields(slip,emp){
   if(!slip||!emp)return slip;
@@ -18478,7 +18375,7 @@ function renderPayslipPage(){
   const myHistory=payslips.filter(p=>p.empId===uid).sort((a,b)=>b.year-a.year||b.month-a.month);
   c.innerHTML=`<div class="card" style="margin-bottom:12px"><div class="card-head"><h3>💰 ${year}년 ${month}월 급여 명세서 ${slip?(slip.confirmed?'<span class="badge bg-green" style="margin-left:6px">확정</span>':'<span class="badge bg-gray" style="margin-left:6px">확정 대기</span>'):""}</h3>
     <div style="display:flex;gap:6px">
-    ${slip?`<button class="btn btn-secondary btn-sm" onclick="printPayslip('${uid}',${year},${month})">🖨 인쇄/저장</button>`:""}
+    ${slip?`<button class="btn btn-secondary btn-sm" onclick="printPayslip('${uid}',${year},${month})">🖨 인쇄/저장</button><button class="btn btn-secondary btn-sm" onclick="downloadPayslipPdf('${uid}',${year},${month})">📄 PDF</button>`:""}
     ${isAdmin?`<button class="btn btn-primary btn-sm" onclick="openAdminPayslipMgmt()">급여 관리</button>`:""}
     </div>
   </div><div class="card-body">
@@ -18529,7 +18426,7 @@ function renderPayslipPage(){
   ${myHistory.length>0?`<div class="card mb3"><div class="card-head"><h3>급여 이력</h3></div><div class="card-body" style="padding:0"><div class="tbl-wrap"><table><thead><tr><th>연월</th><th>지급 합계</th><th>공제 합계</th><th>실수령액</th><th>상태</th><th>관리</th></tr></thead><tbody>
   ${myHistory.slice(0,24).map(p=>`<tr><td>${p.year}년 ${p.month}월</td><td>${fmtSalary(p.gross)}</td><td style="color:#ef4444">${fmtSalary(p.totalDeduct)}</td><td style="font-weight:700;color:#1e40af">${fmtSalary(p.netPay)}</td>
   <td>${p.confirmed?'<span class="badge bg-green">확정</span>':'<span class="badge bg-gray">확정 대기</span>'}</td>
-  <td><button class="btn btn-secondary btn-sm" onclick="printPayslip('${p.empId}',${p.year},${p.month})">🖨 인쇄</button></td></tr>`).join("")}
+  <td><button class="btn btn-secondary btn-sm" onclick="printPayslip('${p.empId}',${p.year},${p.month})">🖨 인쇄</button><button class="btn btn-secondary btn-sm" onclick="downloadPayslipPdf('${p.empId}',${p.year},${p.month})">📄 PDF</button></td></tr>`).join("")}
   </tbody></table></div></div></div>`:""}
   ${isAdmin?renderAdminPayslipSection(year,month):""}`;
 }
@@ -18550,7 +18447,7 @@ function renderAdminPayslipSection(year,month){
       <td>${slip?fmtSalary(slip.netPay):"-"}</td>
       <td>${slip?(slip.confirmed?`<span class="badge bg-green">확정</span>`:'<span class="badge bg-gray">확정 대기</span>'):'<span class="badge bg-red">미생성</span>'}</td>
       <td style="text-align:right;white-space:nowrap" onclick="event.stopPropagation()">
-        ${slip?`<button class="btn btn-secondary btn-sm" onclick="printPayslip('${emp.id}',${year},${month})">인쇄</button>`:""}
+        ${slip?`<button class="btn btn-secondary btn-sm" onclick="printPayslip('${emp.id}',${year},${month})">인쇄</button><button class="btn btn-secondary btn-sm" onclick="downloadPayslipPdf('${emp.id}',${year},${month})">📄 PDF</button>`:""}
         ${slip&&!slip.confirmed?`<button class="btn btn-primary btn-sm" onclick="confirmPayslip('${emp.id}',${year},${month})">확정</button>`:""}
       </td></tr>`;
   }).join("");
@@ -18611,7 +18508,7 @@ function openAdminPayslipDetail(empId,year,month){
       <div style="font-size:24px;font-weight:800;color:#1e40af">${fmtSalary(slip.netPay)}</div>
     </div>
   </div><div class="modal-foot">
-    <button class="btn btn-secondary" onclick="printPayslip('${empId}',${year},${month})">🖨 인쇄</button>
+    <button class="btn btn-secondary" onclick="printPayslip('${empId}',${year},${month})">🖨 인쇄</button><button class="btn btn-secondary btn-sm" onclick="downloadPayslipPdf('${empId}',${year},${month})">📄 PDF</button>
     ${!slip.confirmed?`<button class="btn btn-primary" onclick="confirmPayslip('${empId}',${year},${month});closeModal()">확정</button>`:""}
     <button class="btn btn-secondary" onclick="closeModal()">닫기</button>
   </div></div>`);
@@ -19104,6 +19001,26 @@ async function exportPayrollMgmtCSV(){
     return[emp.name,emp.empNo||"",emp.dept||"",emp.team||"",emp.salary||0,slip.gross,slip.monthly,slip.overtimeAllowance||0,slip.meal,slip.researchAllow||0,slip.posAllow||0,slip.customPay||0,slip.adjustPay||0,slip.totalDeduct,slip.netPay];
   });
   await dlCSV(`급여종합관리_${year}년${month}월.csv`,headers,rows);
+}
+// 급여 명세서 PDF 내려받기 — 서버가 계산(또는 저장된 확정본)으로 PDF를 만든다.
+// 인증 토큰이 필요하므로 일반 <a href>가 아니라 fetch 후 Blob으로 저장한다.
+async function downloadPayslipPdf(empId,year,month){
+  if(!serverConfig.url&&!_isServerUrlLocked()){showToast("서버에 연결된 상태에서만 PDF를 받을 수 있습니다.","error");return;}
+  try{
+    const qs=`empId=${encodeURIComponent(empId)}&year=${encodeURIComponent(year)}&month=${encodeURIComponent(month)}`;
+    const res=await fetch(`${_serverBase()}/api/payroll/payslip.pdf?${qs}`,{headers:_authToken?{Authorization:"Bearer "+_authToken}:{}});
+    if(!res.ok){
+      let msg="급여명세서 PDF를 만들지 못했습니다.";
+      try{msg=(await res.json()).message||msg;}catch{}
+      showToast(msg,"error");return;
+    }
+    // 다운로드 파일명은 ASCII로만 쓴다(일부 브라우저는 download 속성의 비ASCII 이름을 버린다).
+    // 한글 파일명은 서버의 Content-Disposition에 그대로 있다.
+    const name=`payslip_${year}-${String(month).padStart(2,"0")}_${String(empId).replace(/[^A-Za-z0-9_-]/g,"")||"emp"}.pdf`;
+    const url=URL.createObjectURL(await res.blob());
+    const a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){showToast("PDF 다운로드 중 연결 오류가 발생했습니다.","error");}
 }
 function printPayslip(empId,year,month){
   const emp=getEmp(empId);if(!emp){showToast("직원 정보를 찾을 수 없습니다.","error");return;}
@@ -23513,7 +23430,7 @@ function renderOnboardingPage(){
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span>${fl.type==="onboard"?"🟢":"🔴"}</span>
         <strong>${h(fl.empName)}</strong>
-        <span class="fz12 text-gray">${fl.type==="onboard"?"온보딩":"오프보딩"} · 시작 ${h((fl.createdAt||"").slice(0,10))}${fl.completedAt?` · 완료 ${h(fl.completedAt.slice(0,10))}`:""}</span>
+        <span class="fz12 text-gray">${fl.type==="onboard"?"온보딩":"오프보딩"}${fl.sourceCandidateId?" · 채용 전환":""} · 시작 ${h((fl.createdAt||"").slice(0,10))}${fl.completedAt?` · 완료 ${h(fl.completedAt.slice(0,10))}`:""}</span>
         <div style="flex:1;min-width:120px;height:8px;background:#f1f5f9;border-radius:4px;overflow:hidden"><div style="width:${pct}%;height:100%;background:${pct===100?"#16a34a":"#3b82f6"}"></div></div>
         <span class="fz12 fw7">${done}/${total}</span>
         <button class="btn btn-secondary btn-sm" onclick="openOnboardDetailModal('${fl.id}')">체크리스트</button>
@@ -23522,6 +23439,16 @@ function renderOnboardingPage(){
     </div></div>`;
   }).join(""):`<div class="p-empty">진행 중인 절차가 없습니다. 상단 버튼으로 시작하세요.</div>`}
   </div></div>`;
+}
+// 지원자→직원 전환이 성공하면 신규 입사자의 온보딩 체크리스트를 자동으로 연다.
+// 이미 진행 중인 온보딩이 있으면 중복 생성하지 않고, 온보딩 메뉴를 개인적으로 끈
+// 관리자는 절차를 만들지 않는다(서버도 같은 권한으로 onboardingFlows 쓰기를 게이팅).
+function _autoStartOnboardingForHire(emp,candidateId){
+  if(!emp||(currentUser?.menuPerms||{})["onboarding"]===false)return false;
+  if(onboardingFlows.some(f=>String(f.empId)===String(emp.id)&&f.type==="onboard"&&!f.completedAt))return false;
+  const now=new Date().toISOString();
+  onboardingFlows.push({id:genId(),empId:emp.id,empName:emp.name,type:"onboard",items:ONBOARD_TEMPLATE.map(label=>({label,done:false})),sourceCandidateId:String(candidateId||""),createdAt:now,createdBy:currentUser.name,updatedAt:now});
+  return true;
 }
 function openOnboardCreateModal(type){
   const existIds=new Set(onboardingFlows.filter(f=>!f.completedAt&&f.type===type).map(f=>String(f.empId)));
@@ -23685,7 +23612,6 @@ function renderExecDashboardPage(){
   </div>`;
 }
 // ==================== 초과근무 신청·승인 (연장/야간/휴일 → 급여 수당 자동 연동) ====================
-const OT_TYPE_MULT={"연장":1.5,"야간":2.0,"휴일":1.5}; // 통상시급 대비 가산율
 const OT_STATUS_LABEL={pending:badge("승인 대기","gray"),approved:badge("승인됨","green"),rejected:badge("반려","red")};
 function _otCanApprove(r){
   if(!currentUser)return false;
@@ -24512,25 +24438,65 @@ function renderInvStockLogTbl(){
   ${rows.length?rows.map(l=>`<tr><td>${h(new Date(l.createdAt).toLocaleString("ko-KR"))}</td><td>${h(_erpItemName(l.itemId))}</td><td>${h(_erpLocationName(l.locationId))}</td><td>${l.type==="in"?badge("입고","green"):badge("출고","red")}${l.refType==="transfer"?` <span class="fz10 text-gray">(이동)</span>`:""}</td><td style="text-align:right">${l.qty}</td><td>${h(l.memo||"-")}</td><td>${h(l.createdBy||"-")}</td></tr>`).join(""):`<tr><td colspan="7" class="text-gray" style="text-align:center;padding:20px">로그가 없습니다.</td></tr>`}
   </tbody></table></div>`;
 }
-// 재고평가 — 이동평균/FIFO 두 방식의 품목별 재고 금액(참고용 즉석 계산).
-async function openStockValuationModal(asOf){
-  const q=asOf?`?asOf=${encodeURIComponent(asOf)}`:"";
+// 재고평가 — 이동평균/FIFO 두 방식의 재고 금액(참고용 즉석 계산). view="location"이면 창고별로 나눠 보여준다.
+async function openStockValuationModal(asOf,view){
+  view=view==="location"?"location":"item";
+  const q=`?${asOf?`asOf=${encodeURIComponent(asOf)}&`:""}${view==="location"?"by=location":""}`;
   const r=await serverRequest("GET","/api/erp/stock/valuation"+q);
   if(!r?.ok){showToast(r?.message||"재고평가를 불러오지 못했습니다.","error");return;}
   const fmt=n=>Math.round(n||0).toLocaleString();
-  const rows=r.items.map(it=>`<tr><td>${h(it.code||"")}</td><td>${h(it.name||it.itemId)}</td><td class="tr">${(+it.qty||0).toLocaleString()} ${h(it.unit||"")}</td>
+  const itemRow=it=>`<tr><td>${h(it.code||"")}</td><td>${h(it.name||it.itemId)}</td><td class="tr">${(+it.qty||0).toLocaleString()} ${h(it.unit||"")}</td>
     <td class="tr">${fmt(it.avg.unitCost)}</td><td class="tr">${fmt(it.avg.value)}</td>
     <td class="tr">${fmt(it.fifo.unitCost)}</td><td class="tr">${fmt(it.fifo.value)}</td>
-    <td>${it.estimatedRows?`<span class="badge bg-yellow" title="입고 단가가 없어 품목 단가/평균으로 추정한 입고 ${it.estimatedRows}건">추정 ${it.estimatedRows}</span>`:""}</td></tr>`).join("");
-  openModal(`<div class="modal-box" style="max-width:920px"><div class="modal-head"><h3>💰 재고평가 (이동평균 / FIFO)</h3></div><div class="modal-body">
-    <div class="flex gap2 mb3" style="align-items:center"><label class="fl" style="margin:0">기준일</label>
+    <td>${it.estimatedRows?`<span class="badge bg-yellow" title="입고 단가가 없어 품목 단가/평균으로 추정한 입고 ${it.estimatedRows}건">추정 ${it.estimatedRows}</span>`:""}</td></tr>`;
+  const bodyRows=view==="location"
+    ?(r.byLocation?.locations||[]).map(l=>`<tr style="background:#f1f5f9"><th colspan="4">📍 ${h(l.name||l.locationId||"(위치 미지정)")}</th><th class="tr">${fmt(l.totals.avg)}</th><th></th><th class="tr">${fmt(l.totals.fifo)}</th><th></th></tr>${l.items.map(itemRow).join("")}`).join("")
+    :r.items.map(itemRow).join("");
+  const tot=view==="location"?r.byLocation?.totals||r.totals:r.totals;
+  // 회계 반영 — 계정 목록을 불러올 수 있는(회계 모듈 사용 가능) 경우에만 보여준다.
+  await loadAcctAccountsPicker().catch(()=>{});
+  const accts=_acctActiveAccounts();
+  const acctOpts=accts.map(a=>`<option value="${h(a.id)}">${h(a.code)} ${h(a.name)}</option>`).join("");
+  const postHtml=accts.length?`<div class="card mt3"><div class="card-body" style="padding:10px 12px">
+    <div class="fw6 fz12" style="margin-bottom:6px">📒 회계 반영 (재고자산 평가 조정 전표)</div>
+    <div class="fz11 text-gray" style="margin-bottom:8px">기준일의 평가 금액과 직전에 반영한 금액의 차이를 조정 전표로 발행합니다(첫 반영은 전액). 재고 입출고는 자동 분개되지 않으므로 결산 시점에 한 번 맞추는 용도입니다. 같은 기준일·방식은 한 번만 발행됩니다.</div>
+    <div class="flex gap2" style="flex-wrap:wrap;align-items:flex-end">
+      <div><label class="fl" style="margin:0">방식</label><select class="fc" id="val-post-method"><option value="avg">이동평균</option><option value="fifo">FIFO</option></select></div>
+      <div><label class="fl" style="margin:0">재고자산 계정</label><select class="fc" id="val-post-inv"><option value="">선택</option>${acctOpts}</select></div>
+      <div><label class="fl" style="margin:0">평가손익 계정</label><select class="fc" id="val-post-adj"><option value="">선택</option>${acctOpts}</select></div>
+      <button class="btn btn-primary btn-sm" onclick="postStockValuationVoucher()">전표 발행</button>
+    </div></div></div>`:"";
+  window._valAsOfShown=r.asOf||_localDateStr();
+  openModal(`<div class="modal-box" style="max-width:960px"><div class="modal-head"><h3>💰 재고평가 (이동평균 / FIFO)</h3></div><div class="modal-body">
+    <div class="flex gap2 mb3" style="align-items:center;flex-wrap:wrap"><label class="fl" style="margin:0">기준일</label>
       <input class="fc" type="date" id="val-asof" value="${h(r.asOf||"")}" style="max-width:170px">
-      <button class="btn btn-secondary btn-sm" onclick="closeModal();openStockValuationModal($('#val-asof').value)">조회</button></div>
+      <label class="fl" style="margin:0">보기</label>
+      <select class="fc" id="val-view" style="max-width:130px"><option value="item"${view==="item"?" selected":""}>품목별</option><option value="location"${view==="location"?" selected":""}>창고별</option></select>
+      <button class="btn btn-secondary btn-sm" onclick="_valRefresh()">조회</button></div>
     <div class="tbl-wrap"><table class="tbl"><thead><tr><th>코드</th><th>품목</th><th class="tr">수량</th><th class="tr">평균단가</th><th class="tr">이동평균 금액</th><th class="tr">FIFO 단가</th><th class="tr">FIFO 금액</th><th></th></tr></thead>
-    <tbody>${rows||`<tr><td colspan="8" class="tc" style="padding:20px;color:var(--text3)">재고 이력이 없습니다.</td></tr>`}</tbody>
-    <tfoot><tr><th colspan="4">합계</th><th class="tr">${fmt(r.totals.avg)}원</th><th></th><th class="tr">${fmt(r.totals.fifo)}원</th><th></th></tr></tfoot></table></div>
-    <div style="font-size:12px;color:var(--text3);margin-top:8px">참고용 계산입니다. 발주 입고는 발주 단가, 수동 입고는 입력한 취득단가를 쓰고 단가가 없으면 품목 마스터 단가로 추정합니다(배지 표시). 창고 간 이동은 평가에서 제외됩니다.</div>
+    <tbody>${bodyRows||`<tr><td colspan="8" class="tc" style="padding:20px;color:var(--text3)">재고 이력이 없습니다.</td></tr>`}</tbody>
+    <tfoot><tr><th colspan="4">합계</th><th class="tr">${fmt(tot.avg)}원</th><th></th><th class="tr">${fmt(tot.fifo)}원</th><th></th></tr></tfoot></table></div>
+    <div style="font-size:12px;color:var(--text3);margin-top:8px">참고용 계산입니다. 발주 입고는 발주 단가, 수동 입고는 입력한 취득단가를 쓰고 단가가 없으면 품목 마스터 단가로 추정합니다(배지 표시). ${view==="location"?"창고 간 이동은 출발 창고의 단가가 도착 창고로 따라갑니다. 창고별 합계는 단가 흐름 차이로 품목별 합계와 다를 수 있습니다.":"품목별 보기에서는 창고 간 이동이 평가에서 제외됩니다."}</div>
+    ${postHtml}
   </div><div class="modal-foot"><button class="btn btn-secondary" onclick="closeModal()">닫기</button></div></div>`);
+}
+// 조회 버튼 — 모달을 닫기 전에 입력값을 먼저 읽는다(닫으면 입력칸이 사라진다).
+function _valRefresh(){
+  const asOf=$("#val-asof")?.value||"",view=$("#val-view")?.value||"item";
+  closeModal();openStockValuationModal(asOf,view);
+}
+async function postStockValuationVoucher(){
+  const method=$("#val-post-method")?.value,inv=$("#val-post-inv")?.value,adj=$("#val-post-adj")?.value;
+  const asOf=$("#val-asof")?.value||window._valAsOfShown||_localDateStr();
+  if(!inv||!adj){showToast("재고자산 계정과 평가손익 계정을 선택하세요.","error");return;}
+  if(inv===adj){showToast("두 계정은 서로 달라야 합니다.","error");return;}
+  const ok=await askConfirmModal({title:"재고평가 전표 발행",message:`${asOf} 기준 ${method==="fifo"?"FIFO":"이동평균"} 평가 금액을 재고자산 조정 전표로 발행합니다.\n발행한 전표는 회계 > 전표에서 확인·취소할 수 있습니다.`,confirmText:"발행"});
+  if(!ok)return;
+  const r=await serverRequest("POST","/api/erp/stock/valuation/post-voucher",{asOf,method,inventoryAccountId:inv,adjustmentAccountId:adj});
+  if(!r?.ok){showToast(r?.message||"전표를 발행하지 못했습니다.","error");return;}
+  const d=r.valuation||{};
+  showToast(`전표 ${r.voucher?.voucherNo||""} 발행 — 평가 ${Math.round(d.totalValue||0).toLocaleString()}원, 조정 ${Math.round(d.delta||0).toLocaleString()}원`,"success");
+  if(typeof loadAccountingFromServer==="function")loadAccountingFromServer();
 }
 function openStockAdjustModal(){
   if(!erpItems.length||!erpLocations.length){showToast("먼저 품목과 위치를 등록하세요.","error");return;}
@@ -28437,6 +28403,23 @@ function applyLeavePlanItem(startDate,endDate){
     _onVacationTypeChange();_calcVacationDays();
   },50);
 }
+// 연차 사용촉진 안내 메일 자동 발송 설정(관리자). 서버 스케줄러가 통보 기간(1차 7/1~7/10,
+// 2차 11/1~11/10) 중에만, 잔여 연차가 남은 재직자에게 SMTP로 한 번씩 보낸다.
+function renderLeavePromoMailCard(){
+  const on=settings.leavePromotionMail?.enabled===true;
+  return`<div class="card" style="margin-bottom:12px"><div class="card-body" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <div style="flex:1;min-width:220px"><div class="fw7">📧 연차 사용촉진 안내 메일 자동 발송</div>
+    <div class="fz12 text-gray" style="margin-top:4px">1차(7/1~7/10), 2차(11/1~11/10) 통보 기간에 잔여 연차가 남은 재직자에게 안내 메일을 한 번씩 보냅니다. 메일 서버(SMTP) 설정이 필요합니다.</div></div>
+    <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" ${on?"checked":""} onchange="setLeavePromoMail(this.checked)"> <span class="fw7">${on?"사용 중":"사용 안 함"}</span></label>
+  </div></div>`;
+}
+async function setLeavePromoMail(enabled){
+  settings.leavePromotionMail={...(settings.leavePromotionMail||{}),enabled:!!enabled};
+  const r=await _doSave(true).catch(()=>null);
+  const saved=["saved","merged","partial","queued"].includes(r?.status);
+  showToast(saved?(enabled?"연차 촉진 안내 메일을 켰습니다.":"연차 촉진 안내 메일을 껐습니다."):"설정 저장에 실패했습니다. 다시 시도해주세요.",saved?"success":"error");
+  renderLeaveManagementPage();
+}
 function renderLeaveManagementPage(){
   const c=$("#content");
   const isLeader=currentUser.role==="leader";
@@ -28463,7 +28446,8 @@ function renderLeaveManagementPage(){
     <span style="font-size:20px">📝</span><div style="flex:1"><div style="font-size:12px;font-weight:700;color:#b45309">${planRoundNow===1?"1차(7월)":"2차(10월)"} 연차 사용계획서 작성 안내</div><div style="font-size:11px;color:#475569;margin-top:2px">잔여 연차 ${remain}일에 대한 사용계획서를 아직 제출하지 않았습니다. 연차 사용촉진제도에 따라 계획서를 작성해 주세요.</div></div>
     <button class="btn btn-sm" style="background:#b45309;color:white;border:none;font-size:11px" onclick="openLeavePlanModal(${planRoundNow})">계획서 작성</button>
   </div>`:""
-  c.innerHTML=`${leavePrmBanner}${leavePlanBanner}${renderLeavePlanSection(uid)}<div class="card" style="margin-bottom:12px"><div class="card-head"><h3>🌴 내 연차 현황</h3>
+  const leavePromoMailCard=currentUser.role==="admin"?renderLeavePromoMailCard():"";
+  c.innerHTML=`${leavePromoMailCard}${leavePrmBanner}${leavePlanBanner}${renderLeavePlanSection(uid)}<div class="card" style="margin-bottom:12px"><div class="card-head"><h3>🌴 내 연차 현황</h3>
     <button class="btn btn-primary btn-sm" onclick="openApprovalForm('tpl-vacation')">연차 신청</button>
   </div><div class="card-body">
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
@@ -32694,7 +32678,7 @@ function openExitInterviewModal(id,presetEmpId){
     :`<div class="fg"><label class="fl">대상자 검색(이름/사번)</label><input class="fc" id="ei-emp-search" placeholder="예: 홍길동" oninput="const s=$('#ei-emp');s.innerHTML=_sevEmpOptionsHtml(this.value)"></div><div class="fg"><label class="fl">대상자 <span class="req">*</span></label><select class="fc" id="ei-emp">${_sevEmpOptionsHtml("")}</select></div>`}
     <div style="display:flex;gap:8px"><div class="fg" style="flex:1"><label class="fl">면담일</label><input class="fc" type="date" id="ei-date" value="${h(r?.interviewDate||_localDateStr())}"></div><div class="fg" style="flex:1"><label class="fl">면담자</label><input class="fc" id="ei-interviewer" maxlength="50" value="${h(r?.interviewerName||currentUser.name||"")}"></div></div>
     <div style="display:flex;gap:8px"><div class="fg" style="flex:1"><label class="fl">상태</label><select class="fc" id="ei-status"><option value="done" ${r?.status!=="scheduled"?"selected":""}>면담 완료</option><option value="scheduled" ${r?.status==="scheduled"?"selected":""}>면담 예정</option></select></div><div class="fg" style="flex:1"><label class="fl">주된 퇴직 사유 (완료 시 필수)</label><select class="fc" id="ei-reason"><option value="">선택</option>${Object.entries(EXIT_REASONS).map(([k,v])=>`<option value="${k}" ${r?.reasonCategory===k?"selected":""}>${v}</option>`).join("")}</select></div></div>
-    <div class="fg"><label class="fl">퇴직 사유 상세</label><textarea class="fc" id="ei-detail" rows="3" maxlength="2000" placeholder="예: 직무 성장 기회가 부족하다고 느꼈음">${h(r?.reasonDetail||"")}</textarea></div>
+    <div class="fg"><label class="fl">퇴직 사유 상세</label><textarea class="fc" id="ei-detail" rows="3" maxlength="2000" placeholder="예: 직무 성장 기회가 부족하다고 느꼈음">${h(r?.reasonDetail??(emp?.retireReason?`퇴직 처리 시 사유: ${emp.retireReason}`:""))}</textarea></div>
     <div style="display:flex;gap:8px"><div class="fg" style="flex:1"><label class="fl">회사 만족도</label><select class="fc" id="ei-sat"><option value="">-</option>${[1,2,3,4,5].map(n=>`<option ${Number(r?.satisfaction)===n?"selected":""}>${n}</option>`).join("")}</select></div><div class="fg" style="flex:1"><label class="fl">회사 추천 의향</label><select class="fc" id="ei-rec"><option value="">-</option><option value="yes" ${r?.wouldRecommend==="yes"?"selected":""}>추천</option><option value="no" ${r?.wouldRecommend==="no"?"selected":""}>비추천</option></select></div><div class="fg" style="flex:1"><label class="fl">재입사</label><select class="fc" id="ei-rehire"><option value="">-</option>${Object.entries(EXIT_REHIRE).map(([k,v])=>`<option value="${k}" ${r?.rehireEligible===k?"selected":""}>${v}</option>`).join("")}</select></div></div>
     <div class="fg"><label class="fl">회사에 바라는 점·피드백</label><textarea class="fc" id="ei-feedback" rows="3" maxlength="3000" placeholder="예: 교육 지원과 성과 보상 기준을 명확히 해주면 좋겠다">${h(r?.feedback||"")}</textarea></div>
     <div class="fz11 text-gray">퇴직 면담 기록은 관리자만 볼 수 있습니다.</div>
