@@ -7864,6 +7864,7 @@ function renderSidebar(){
       {id:"contract-mgmt",label:"계약 관리",icon:"📑",desc:"계약직군 계약기간·만료 임박 현황",roles:["admin","director"]},
       {id:"hr-stats",label:"인사 통계",icon:"📊",desc:"인원현황·입퇴사율 분석",roles:["admin"]},
       {id:"exit-interviews",label:"퇴직 면담",icon:"🚪",desc:"퇴직자 면담 기록·퇴직 사유 통계",roles:["admin"]},
+      {id:"hr-retention",label:"퇴직자 개인정보 파기",icon:"🗄",desc:"보관 기간 경과 퇴직자 개인정보 분리·파기",roles:["admin"]},
       {id:"long-service-award",label:"장기근속 포상",icon:"🏅",desc:"전직원 근속연수별 포상 기준·대상자 현황",roles:["admin"]},
       {id:"award-history",label:"(최)우수사원 선정 이력",icon:"🏆",desc:"전직원 우수사원 선정 이력 조회",roles:["admin","director","leader"]},
       {id:"hr-welfare-points",label:"복지포인트 현황(전체)",icon:"🎁",desc:"전체 직원 복지포인트 부여·사용 현황",roles:welfareAllRoles},
@@ -8019,6 +8020,7 @@ function renderSidebar(){
   titles["succession-planning"]="핵심직무 승계계획";
   titles["skills-architecture"]="직무·스킬 아키텍처";
   titles["workforce-planning"]="전략적 인력계획";
+  titles["hr-retention"]="퇴직자 개인정보 파기";
   titles["position-control"]="정원·포지션 관리";
   titles["position-requests"]="정원 신설·증원 요청";
   titles["okr"]="OKR";
@@ -8154,7 +8156,7 @@ const PAGE_ROLES={
   "evaluation-center":["admin","director","leader","member"],"comp-evaluator-setup":["admin","director","leader"],
   "engagement-pulse-create":["admin"],"engagement-pulse-action-new":["admin","director","leader"],
   "engagement-pulse-action-detail":["admin","director","leader","member"],
-  "hr-register":["admin"],"hr-changes":["admin"],"contract-mgmt":["admin","director"],"hr-stats":["admin"],"hr-list":["admin","director","leader"],
+  "hr-register":["admin"],"hr-changes":["admin"],"hr-retention":["admin"],"contract-mgmt":["admin","director"],"hr-stats":["admin"],"hr-list":["admin","director","leader"],
   "long-service-award":["admin"],"award-history":["admin","director","leader"],
   "hr-mandatory-training":["admin","director","leader"],
   "learning-center":["admin","director","leader","member"],"learning-course-edit":["admin"],"learning-assignment-edit":["admin"],
@@ -8452,7 +8454,7 @@ function renderEngagementPulsePage(){
 function renderPage(){
   if(currentPage&&currentPage.startsWith("cat:")){renderCategoryLanding(currentPage.slice(4));renderCatNav();const attendBar=document.getElementById("attend-bar");if(attendBar)attendBar.innerHTML=(currentUser&&currentPage==="dashboard")?_renderTeamTodayWidget(currentUser):"";return;}
   if(currentPage&&currentPage.startsWith("board-")){renderBoardPage();renderCatNav();const attendBar=document.getElementById("attend-bar");if(attendBar)attendBar.innerHTML=(currentUser&&currentPage==="dashboard")?_renderTeamTodayWidget(currentUser):"";return;}
-  const pages={dashboard:renderDashboard,"evaluation-center":renderEvaluationCenter,"comp-evaluator-setup":renderEvaluatorSetupPage,"my-profile":renderMyProfile,"hr-register":renderHRRegister,"hr-list":renderHRList,"hr-changes":renderHRChanges,kpi:()=>renderKPI(false),"kpi-results":()=>renderKPI(true),"my-kpi":renderMyKPI,"grade-view":renderGradeView,"comp-grade-view":renderCompGradeView,"comp-settings-shortcut":()=>gotoPage("eval-ops"),"comp-eval":renderCompEval,"data-mgmt":renderDataManagementPage,"core-talent":renderCoreTalentPage,"talent-dev":renderTalentDevPage,"promotion-mgmt":renderPromotionPageStandalone,"low-performer":renderLowPerformer,"activity-log":()=>{loadActivityFromServer();},"first-eval":()=>{approvalTab="eval";approvalSearch={name:"",dept:""};renderApprovals();},"second-eval":()=>{approvalTab="eval";approvalSearch={name:"",dept:""};renderApprovals();},"kpi-amend":()=>{approvalTab="requests";approvalSearch={name:"",dept:""};renderApprovals();},
+  const pages={dashboard:renderDashboard,"evaluation-center":renderEvaluationCenter,"comp-evaluator-setup":renderEvaluatorSetupPage,"my-profile":renderMyProfile,"hr-register":renderHRRegister,"hr-list":renderHRList,"hr-changes":renderHRChanges,"hr-retention":renderRetentionPage,kpi:()=>renderKPI(false),"kpi-results":()=>renderKPI(true),"my-kpi":renderMyKPI,"grade-view":renderGradeView,"comp-grade-view":renderCompGradeView,"comp-settings-shortcut":()=>gotoPage("eval-ops"),"comp-eval":renderCompEval,"data-mgmt":renderDataManagementPage,"core-talent":renderCoreTalentPage,"talent-dev":renderTalentDevPage,"promotion-mgmt":renderPromotionPageStandalone,"low-performer":renderLowPerformer,"activity-log":()=>{loadActivityFromServer();},"first-eval":()=>{approvalTab="eval";approvalSearch={name:"",dept:""};renderApprovals();},"second-eval":()=>{approvalTab="eval";approvalSearch={name:"",dept:""};renderApprovals();},"kpi-amend":()=>{approvalTab="requests";approvalSearch={name:"",dept:""};renderApprovals();},
   // Epic B #1(2026-10) — 중간 단계 승인자가 team_leader/dept_director가 아닌
   // specific_employee(예: role:"member"인 인사팀 직원)일 수 있어, first-eval/second-eval/
   // kpi-amend처럼 role로 막힌 기존 페이지로는 접근할 방법이 없다. PAGE_ROLES에 등록하지
@@ -33526,6 +33528,120 @@ try {
   const raw = sessionStorage.getItem('_masterImpersonateHandoff');
   if(raw){ _masterHandoff = JSON.parse(raw); sessionStorage.removeItem('_masterImpersonateHandoff'); }
 } catch(e){}
+// ==== 퇴직자 개인정보 파기 (관리자) ====
+// 보관 기간(기본 36개월)이 지난 퇴직자 중 관리자가 고른 사람의 개인 식별·연락·인적 상세를 지운다.
+// 실제 판정과 파기는 서버가 한다(/api/employees/retention). 여기서는 대상 목록과 선택만 보여준다.
+function renderRetentionPage(){
+  const c=$("#content");if(!c)return;
+  c.innerHTML=`<div class="card"><div class="card-head"><h3>🗄 퇴직자 개인정보 파기</h3></div><div class="card-body"><div class="p-empty">불러오는 중...</div></div></div>`;
+  _loadRetentionPage();
+}
+async function _loadRetentionPage(){
+  const r=await serverRequest("GET","/api/employees/retention");
+  const c=$("#content");if(!c||currentPage!=="hr-retention")return;
+  if(!r?.ok){c.innerHTML=`<div class="card"><div class="card-body"><div class="p-empty">${h(r?.message||"대상 목록을 불러오지 못했습니다.")}</div></div></div>`;return;}
+  const rows=r.candidates.map(x=>`<tr><td><input type="checkbox" class="ret-pick" value="${h(x.id)}"></td><td>${h(x.name)}</td><td>${h(x.empNo)}</td><td>${h(x.dept)} ${h(x.team)}</td><td>${h(x.retireDate)}</td><td>${h(x.retireReason)}</td></tr>`).join("");
+  c.innerHTML=`<div class="card" style="margin-bottom:12px"><div class="card-head"><h3>🗄 퇴직자 개인정보 파기</h3></div><div class="card-body">
+    <div class="info-note mb3">퇴직 후 <strong>${r.months}개월</strong>이 지난 퇴직자 중 선택한 사람의 이름·연락처·주소·생년월일·연봉 등 개인정보를 지웁니다. 사번·부서·입퇴사일·퇴직 사유는 통계용으로 남습니다. 급여명세서와 세무 기록은 법정 보존 기간에 따라 유지됩니다. <strong>되돌릴 수 없습니다.</strong></div>
+    <div class="flex gap2 wrap mb3">
+      <div class="fg"><label class="fl">보관 기간(개월)</label><input class="fc" type="number" min="12" max="120" value="${r.months}" style="max-width:120px" onchange="setRetentionMonths(this.value)"></div>
+      <div class="fz12 text-gray" style="align-self:end">기준일 ${h(r.today)} · ${h(r.cutoff)} 이전에 퇴직한 사람이 대상입니다.</div>
+    </div>
+    ${r.candidates.length?`<div class="tbl-wrap"><table><thead><tr><th><input type="checkbox" onclick="toggleAllRetentionPicks(this.checked)"></th><th>이름</th><th>사번</th><th>부서/팀</th><th>퇴직일</th><th>퇴직 사유</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="flex gap2 mt3"><input class="fc" id="ret-confirm" placeholder="확인 문구 '파기' 입력" style="max-width:220px"><button class="btn btn-danger" onclick="purgeRetentionPicks()">선택 대상 개인정보 파기</button></div>`:`<div class="p-empty">파기 대상 퇴직자가 없습니다.</div>`}
+    <div class="fz12 text-gray mt3">이미 파기된 인원: ${r.purgedCount}명</div>
+  </div></div>`;
+}
+function toggleAllRetentionPicks(on){document.querySelectorAll(".ret-pick").forEach(x=>{x.checked=!!on;});}
+function setRetentionMonths(value){
+  const n=Number(value);
+  if(!Number.isInteger(n)||n<12||n>120){showToast("보관 기간은 12~120개월 사이의 정수여야 합니다.","error");_loadRetentionPage();return;}
+  settings.retentionMonths=n;
+  autoSaveToServerIfEnabled();
+  showToast(`보관 기간을 ${n}개월로 설정했습니다.`,"success");
+  _loadRetentionPage();
+}
+async function purgeRetentionPicks(){
+  const ids=[...document.querySelectorAll(".ret-pick:checked")].map(x=>x.value);
+  if(!ids.length){showToast("파기할 퇴직자를 선택하세요.","error");return;}
+  if(($("#ret-confirm")?.value||"").trim()!=="파기"){showToast("확인 문구 '파기'를 입력하세요.","error");return;}
+  const ok=await askConfirmModal({title:"퇴직자 개인정보 파기",message:`선택한 ${ids.length}명의 개인정보를 파기합니다.`,
+    impacts:[{label:"대상",value:`${ids.length}명`}],
+    warnings:["되돌릴 수 없습니다. 이름·연락처·주소·생년월일·연봉이 지워집니다."],confirmText:"파기",danger:true});
+  if(!ok)return;
+  const r=await serverRequest("POST","/api/employees/retention/purge",{ids,confirm:"파기"});
+  if(!r?.ok){showToast(r?.message||"파기하지 못했습니다.","error");return;}
+  await loadFromServer();
+  showToast(`${r.purged.length}명의 개인정보를 파기했습니다.${r.skipped.length?` ${r.skipped.length}명은 대상이 아니어서 제외했습니다.`:""}`,"success");
+  _loadRetentionPage();
+}
+
+// ==== 세션 만료 안내·연장 ====
+// 서버 토큰은 12시간짜리다. 만료 5분 전에 하단 배너로 안내하고(입력 내용은 먼저 자동 저장),
+// "세션 연장"을 누르면 같은 신원의 새 토큰을 받는다. 만료 시각은 토큰 payload의 exp를 표시용으로만
+// 읽는다 — 실제 인증은 항상 서버가 검증한다. 열린 입력 창을 덮지 않도록 모달 대신 배너를 쓴다.
+const _SESSION_WARN_MS=5*60*1000;
+let _sessionWarned=false,_sessionExpiredShown=false;
+function _sessionExpiryMs(token){
+  try{
+    const body=String(token||"").split(".")[0];
+    if(!body)return 0;
+    const b64=body.replace(/-/g,"+").replace(/_/g,"/");
+    const bytes=Uint8Array.from(atob(b64),ch=>ch.charCodeAt(0));
+    return Number(JSON.parse(new TextDecoder().decode(bytes)).exp)||0;
+  }catch(e){return 0;}
+}
+function _showSessionBanner(html){
+  let el=document.getElementById("session-banner");
+  if(!el){
+    el=document.createElement("div");el.id="session-banner";el.setAttribute("role","alert");
+    el.style.cssText="position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:10000;background:#1e293b;color:#fff;padding:12px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:13px;max-width:92vw";
+    document.body.appendChild(el);
+  }
+  el.innerHTML=html;
+}
+function _hideSessionBanner(){document.getElementById("session-banner")?.remove();}
+// 세션 상태 점검. now는 테스트에서 주입할 수 있다. 반환: none | ok | warn | expired
+function _checkSessionExpiry(now=Date.now()){
+  if(!_authToken)return"none";
+  const exp=_sessionExpiryMs(_authToken);
+  if(!exp)return"none";
+  const left=exp-now;
+  if(left<=0){
+    if(!_sessionExpiredShown){_sessionExpiredShown=true;_showSessionExpired();}
+    return"expired";
+  }
+  if(left<=_SESSION_WARN_MS){
+    if(!_sessionWarned){_sessionWarned=true;_showSessionWarning(left);}
+    return"warn";
+  }
+  _sessionWarned=false;_sessionExpiredShown=false;
+  return"ok";
+}
+function _showSessionWarning(leftMs){
+  _doSave(true).catch(()=>{});
+  const mins=Math.max(1,Math.ceil(leftMs/60000));
+  _showSessionBanner(`<span>⏳ 로그인 세션이 약 ${mins}분 후 만료됩니다. 입력 중인 내용은 자동 저장했습니다.</span>
+    <button class="btn btn-primary btn-sm" onclick="_extendSession()">세션 연장</button>
+    <button class="btn btn-ghost btn-sm" style="color:#cbd5e1" onclick="_hideSessionBanner()">닫기</button>`);
+}
+function _showSessionExpired(){
+  _showSessionBanner(`<span>세션이 만료되었습니다. 다시 로그인하면 자동 저장된 내용을 이어서 볼 수 있습니다.</span>
+    <button class="btn btn-primary btn-sm" onclick="location.reload()">다시 로그인</button>`);
+}
+async function _extendSession(){
+  const r=await serverRequest("POST","/api/auth/refresh",{}).catch(()=>null);
+  if(r?.ok&&r.token){
+    _setAuthToken(r.token);
+    _sessionWarned=false;_sessionExpiredShown=false;
+    _hideSessionBanner();
+    showToast("로그인 세션을 연장했습니다.","success");
+    return;
+  }
+  showToast(r?.message||"세션을 연장하지 못했습니다. 다시 로그인해 주세요.","error");
+}
+setInterval(()=>{try{_checkSessionExpiry();}catch(e){}},30000);
+
 if(_demoMode) _loadDemoState(); // restore saved employees/kpiEntries before login screen
 if(_masterHandoff && _authToken){
   _completeLogin(_masterHandoff);

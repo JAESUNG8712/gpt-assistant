@@ -22,6 +22,7 @@ const { assertFieldOrder } = require("./lib/field-order-guard");
 const { saveRejectInfo, snapshotIntendedRecord, findSilentRejections } = require("./lib/save-feedback");
 const { computeStockValuation, computeLocationValuation } = require("./lib/stock-valuation");
 const mailer = require("./lib/mailer");
+const retention = require("./lib/retention");
 const PayslipCalc = require("./public/payslip-calc.js");
 const { renderPayslipPdf } = require("./lib/payslip-pdf");
 const { retryDelays, nextOutboxState, SENDING_LEASE_MS, ownsOutboxClaim } = require("./lib/webhook-outbox");
@@ -1201,7 +1202,7 @@ async function _getNextEmployeeId() {
     return _nextEmployeeIdSeq;
   }
   await pool.query(
-    "INSERT INTO app_meta (key, value) SELECT 'next_employee_id', (COALESCE(MAX(id::bigint), 0) + 1)::text FROM employees ON CONFLICT (key) DO NOTHING"
+    "INSERT INTO app_meta (key, value) SELECT 'next_employee_id', (COALESCE(MAX(CASE WHEN id ~ '^[0-9]{1,18}$' THEN id::bigint END), 0) + 1)::text FROM employees ON CONFLICT (key) DO NOTHING"
   );
   // 카운터가 최초 생성된 이후에도, POST /save의 범용 upsert 경로(회사 admin이 기존
   // id를 그대로 들고 있는 직원 배열을 저장하는 정상 흐름 — 백업 복원 등)를 통해 이
@@ -1214,7 +1215,7 @@ async function _getNextEmployeeId() {
   // 스스로 복구한다(절대 낮추지 않음 — 낮추면 오히려 새로운 충돌을 만듦). UPDATE는
   // 행 잠금을 거니 동시 호출끼리도 안전하게 직렬화된다.
   await pool.query(
-    "UPDATE app_meta SET value = GREATEST(value::bigint, (SELECT COALESCE(MAX(id::bigint),0)+1 FROM employees))::text WHERE key = 'next_employee_id'"
+    "UPDATE app_meta SET value = GREATEST(value::bigint, (SELECT COALESCE(MAX(CASE WHEN id ~ '^[0-9]{1,18}$' THEN id::bigint END),0)+1 FROM employees))::text WHERE key = 'next_employee_id'"
   );
   const { rows } = await pool.query(
     "UPDATE app_meta SET value = (value::bigint + 1)::text WHERE key = 'next_employee_id' RETURNING value"
@@ -5916,6 +5917,119 @@ app.post("/api/auth/2fa/settings", loginLimiter, async (req, res) => {
     res.status(e.status || 500).json({ ok: false, code: e.code || "TWO_FACTOR_UPDATE_FAILED", message: _safeErrMsg(e) });
   }
 });
+// 세션 연장: 인증된 토큰을 같은 신원으로 다시 발급한다(만료 시각만 새로 계산한다). 매 요청의
+// authenticate()가 계정 상태·세션 철회 여부를 이미 확인하므로 여기서는 추가 검사를 하지 않는다.
+// 마스터 권한의 impersonation 세션은 연장하지 않는다 — 짧은 수명이 그 세션의 안전 장치이기 때문이다.
+app.post("/api/auth/refresh", (req, res) => {
+  if (!requireAuth(req, res)) return;
+  if (req.auth.actingAsMaster || !req.auth.empId) {
+    return res.status(409).json({ ok: false, code: "SESSION_NOT_EXTENDABLE", message: "이 세션은 연장할 수 없습니다. 다시 로그인하세요." });
+  }
+  const token = signToken({
+    empId: req.auth.empId, loginId: req.auth.loginId, role: req.auth.role,
+    companyId: req.auth.companyId || null, authVersion: req.auth.authVersion || 0,
+  });
+  res.json({ ok: true, token, expiresAt: new Date(Date.now() + SESSION_TTL_SEC * 1000).toISOString() });
+});
+
+// 퇴직자 개인정보 분리·파기. 퇴직 후 보관 기간(기본 36개월)이 지난 퇴직자만 대상이며, 관리자가
+// 명시적으로 고른 사람만 익명화한다. 급여명세서·세무 기록은 별도 컬렉션이라 그대로 둔다(lib/retention.js).
+const RETENTION_PURGE_MAX = 200;
+app.get("/api/employees/retention", async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  if (!requirePage(req, res, "hr-retention")) return;
+  try {
+    const companyId = req.auth.companyId || null;
+    const stored = await loadData(companyId);
+    const months = retention.retentionMonths(stored.settings);
+    const today = _kstToday();
+    const employees = stored.employees || [];
+    const candidates = employees
+      .filter(e => retention.isPurgeEligible(e, months, today))
+      .map(e => ({
+        id: String(e.id), empNo: e.empNo || "", name: e.name || "", dept: e.dept || "", team: e.team || "",
+        retireDate: e.retireDate || "", retireReason: e.retireReason || "",
+      }))
+      .sort((a, b) => a.retireDate.localeCompare(b.retireDate));
+    res.json({
+      ok: true, months, today, cutoff: retention.purgeCutoff(months, today), candidates,
+      purgedCount: employees.filter(e => e.piiPurgedAt).length,
+    });
+  } catch (e) { res.status(500).json({ ok: false, message: _safeErrMsg(e) }); }
+});
+app.post("/api/employees/retention/purge", async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  if (!requirePage(req, res, "hr-retention")) return;
+  const { ids, confirm } = req.body || {};
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > RETENTION_PURGE_MAX ||
+      ids.some(id => typeof id !== "string" && typeof id !== "number")) {
+    return res.status(400).json({ ok: false, code: "INVALID_PURGE_REQUEST", message: `파기 대상을 1~${RETENTION_PURGE_MAX}명 사이로 선택하세요.` });
+  }
+  if (confirm !== "파기") {
+    return res.status(400).json({ ok: false, code: "PURGE_CONFIRM_REQUIRED", message: "확인 문구 '파기'를 입력해야 합니다." });
+  }
+  try {
+    const companyId = req.auth.companyId || null;
+    const actor = req.auth;
+    const result = await _withSaveLock(() => _withDistributedSaveLock(companyId, async client => {
+      const stored = await loadData(companyId, client);
+      const months = retention.retentionMonths(stored.settings);
+      const today = _kstToday();
+      const wanted = new Set(ids.map(String));
+      const found = new Set();
+      const purged = [], skipped = [];
+      const actorName = (stored.employees || []).find(e => String(e.id) === String(actor.empId))?.name || "";
+      const nextEmployees = (stored.employees || []).map(e => {
+        if (!e || !wanted.has(String(e.id))) return e;
+        found.add(String(e.id));
+        if (!retention.isPurgeEligible(e, months, today)) {
+          skipped.push({ id: String(e.id), reason: "보관 기간이 지나지 않았거나 파기할 수 없는 대상입니다." });
+          return e;
+        }
+        purged.push(String(e.id));
+        // 단조 증가하는 updatedAt — PostgreSQL 모드의 employees upsert는 더 새로운 값만 반영한다.
+        const now = new Date(Math.max(Date.now(), (Date.parse(e.updatedAt || e.createdAt) || 0) + 1)).toISOString();
+        return retention.anonymizeEmployee(e, { now, actorName });
+      });
+      for (const id of wanted) {
+        if (!found.has(id)) skipped.push({ id, reason: "대상을 찾을 수 없습니다." });
+      }
+      if (!purged.length) return { purged, skipped, months };
+      const label = `retention:purge:${actor.empId}`;
+      const persistActor = { role: "admin", empId: actor.empId, companyId };
+      if (client) {
+        await client.query("BEGIN");
+        try {
+          await _persistDataLocked({ employees: nextEmployees }, label, companyId, persistActor, client);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        }
+        _bumpVersion(companyId);
+      } else {
+        await _persistDataLocked({ employees: nextEmployees }, label, companyId, persistActor);
+      }
+      broadcastSSE("data_updated", { version: _getVersion(companyId), meta: {} }, null, companyId);
+      return { purged, skipped, months, actorName };
+    }));
+    if (result.purged.length) {
+      await addActivityLog({
+        userId: _authenticatedActorKey(req.auth),
+        userName: result.actorName || _authenticatedDisplayName(req.auth, null),
+        action: "employee_pii_purged",
+        target: "퇴직자 개인정보",
+        targetId: result.purged.join(","),
+        detail: `${result.purged.length}명 개인정보 파기(보관 ${result.months}개월)`,
+        time: new Date().toISOString(),
+      }, companyId);
+    }
+    res.json({ ok: true, purged: result.purged, skipped: result.skipped, months: result.months });
+  } catch (e) {
+    res.status(e.status || 500).json({ ok: false, code: e.code, message: _safeErrMsg(e) });
+  }
+});
+
 // 구형 클라이언트 호환용 순수 검증 API. 계정 설정은 변경하지 않는다.
 // 실제 설정 변경/해제는 /settings에서 서버 저장값으로 검증한다.
 app.post("/api/auth/2fa/verify-code", loginLimiter, async (req, res) => {
