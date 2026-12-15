@@ -25,9 +25,15 @@
    { "ok": true, "employee": { "id": 2, "name": "...", "role": "admin|director|leader|member", ... }, "token": "eyJ..." }
    // 응답 (2FA 필요)
    { "ok": true, "requireOtp": true, "message": "..." }
+   // 응답 (이메일 인증 코드 필요: 회사 설정 settings.loginEmailOtp.enabled가 켜진 경우, 2FA 미사용 직원)
+   { "ok": false, "requireEmailOtp": true, "emailChallengeId": "…", "message": "me*****@company.test 주소로 인증 코드를 보냈습니다." }
+   // 이어서 같은 loginId/pw에 코드를 실어 다시 호출
+   { "loginId": "…", "pw": "…", "emailChallengeId": "…", "emailCode": "123456" }
    // 응답 (실패)
    { "ok": false, "message": "아이디 또는 비밀번호가 올바르지 않습니다." }
    ```
+   - 이메일 인증 코드: 6자리, 5분 유효, 틀린 입력 5회면 도전이 만료됩니다. 같은 직원에게 1분 안에는 재발송하지 않습니다(`EMAIL_OTP_COOLDOWN`). 코드 원문은 서버에 저장하지 않으며 발급 상태는 프로세스 메모리에만 둡니다(다중 인스턴스 확장 시 공유 저장소 필요).
+   - 메일 서버가 없으면 `EMAIL_OTP_UNAVAILABLE`, 직원 이메일이 없으면 `EMAIL_OTP_NO_ADDRESS`, 발송 실패는 `EMAIL_OTP_SEND_FAILED`로 응답합니다. 메일 서버를 끈 상태에서 이 기능이 켜져 있으면 모든 직원의 로그인이 막히므로, 설정 화면은 메일 서버와 관리자 본인 이메일이 있을 때만 켜게 합니다.
    - `employee` 객체에는 `pw` 필드가 없습니다(서버가 항상 제거).
    - `token`은 HMAC 서명된 문자열이며 **12시간 후 만료**됩니다. 만료되면 다시 `/login`을 호출해야 합니다.
    - 실패한 시도만 세어 IP당 15분에 20회로 제한합니다(초과 시 429). 성공한 로그인은 횟수에 포함되지 않습니다.

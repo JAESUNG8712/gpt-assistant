@@ -7566,7 +7566,12 @@ function doLogin(){
   // 환경에서 더 이상 성립하지 않으므로 완전히 폐기했다(신규 회사는 "회사 만들기" 화면의
   // POST /api/companies/register로 가입 즉시 토큰을 발급받는다).
   const otp=$("#l-otp")?.value?.trim();
-  serverRequest("POST","/login",{companyCode:companyCode||undefined,loginId:id,pw,otp:otp||undefined}).then(r=>{
+  // 이메일 인증 코드 단계: 재발송 버튼은 코드 없이 다시 로그인을 요청해 새 코드를 받는다.
+  const emailCodeTyped=_emailOtpResendRequested?undefined:$("#l-email-otp")?.value?.trim();
+  _emailOtpResendRequested=false;
+  const emailCode=emailCodeTyped||undefined;
+  const emailChallengeId=emailCode&&_pendingEmailOtp?.challengeId||undefined;
+  serverRequest("POST","/login",{companyCode:companyCode||undefined,loginId:id,pw,otp:otp||undefined,emailChallengeId,emailCode}).then(r=>{
     if(r && r.ok && r.employee){
       _setAuthToken(r.token||null);
       if(companyCode) _setCachedCompanyCode(companyCode);
@@ -7583,10 +7588,14 @@ function doLogin(){
       employees=[r.employee];
       companyFeatures=r.companyFeatures||{};
       _pendingOtpLogin=null;
+      _pendingEmailOtp=null;
       _completeLogin(r.employee);
     } else if(r && r.requireOtp){
       _pendingOtpLogin={loginId:id,pw};
       _showOtpPrompt(r.message);
+    } else if(r && r.requireEmailOtp){
+      _pendingEmailOtp={loginId:id,pw,challengeId:r.emailChallengeId||null};
+      _showEmailOtpPrompt(r.message);
     } else {
       _loginShowErr(r?.message);
     }
@@ -7594,6 +7603,28 @@ function doLogin(){
     // 서버 요청 자체가 실패(네트워크 문제 등)한 경우에만 최후 수단으로 로컬 매칭 시도
     if(!_loginTryLocal(id,pw))_loginShowErr();
   });
+}
+// 이메일 인증 코드 2차 인증 대기 상태. challengeId는 서버가 발급한 도전 id(코드 원문은 서버만 안다).
+let _pendingEmailOtp=null;
+let _emailOtpResendRequested=false;
+function _showEmailOtpPrompt(msg){
+  const el=$("#login-err");if(!el)return;
+  const msgHtml=msg?`<div class="alert alert-info">${h(msg)}</div>`:"";
+  // 입력칸이 이미 있으면 안내 문구만 바꾼다 — 다시 그리면 사용자가 입력한 코드가 지워진다.
+  if($("#l-email-otp")){
+    const box=$("#l-email-otp-msg");if(box)box.innerHTML=msgHtml;
+    $("#l-email-otp").focus();
+    return;
+  }
+  el.innerHTML=`<div id="l-email-otp-msg">${msgHtml}</div>
+  <div class="fg" style="margin-top:8px"><label class="fl" for="l-email-otp">이메일로 받은 6자리 인증 코드</label><input class="fc" id="l-email-otp" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" onkeydown="if(event.key==='Enter')doLogin()"></div>
+  <div class="fz12 text-gray" style="margin-top:6px">코드는 5분 동안 유효하며 5번까지 입력할 수 있습니다. <button type="button" class="btn btn-secondary btn-sm" onclick="_resendEmailOtp()">코드 다시 받기</button></div>`;
+  setTimeout(()=>$("#l-email-otp")?.focus(),30);
+}
+function _resendEmailOtp(){
+  _emailOtpResendRequested=true;
+  if(_pendingEmailOtp) _pendingEmailOtp.challengeId=null;
+  doLogin();
 }
 function _showOtpPrompt(msg){
   const el=$("#login-err");if(!el)return;
@@ -7723,7 +7754,7 @@ function render(){
   // 스코프 밖이라 검색창을 빼고, 모바일 하단 탭도 5개 전부(홈/근태/결재/급여/내정보) 이
   // 모듈에 없는 화면이라 통째로 숨긴다 — 사이드바(모바일에서는 드로어)로만 이동한다.
   const searchBoxHtml=EVAL_ONLY_MODE?"":`<div style="position:relative;flex:1;min-width:0;max-width:260px" id="search-wrap"><div class="topbar-search"><span style="font-size:13px;color:#94a3b8;flex-shrink:0">🔍</span><input type="search" placeholder="검색..." autocomplete="off" id="global-search-input" oninput="onGlobalSearchInput(this.value)" onblur="setTimeout(closeGlobalSearch,200)" style="min-height:0;font-size:13px;padding:0"></div><div class="search-dropdown" id="search-dropdown" style="display:none"></div></div>`;
-  app.innerHTML=`<div id="sidebar"></div><div id="main">${_demoBannerHtml}<div id="topbar"><button id="mobile-menu-btn" type="button" onclick="toggleSidebar()" title="메뉴" aria-controls="sidebar" aria-expanded="false" aria-label="메뉴 열기">☰</button><h1 style="font-size:14px;font-weight:700;color:#1e293b;flex-shrink:0" id="page-title"></h1>${searchBoxHtml}<div class="flex items-c gap2" style="flex-shrink:0;margin-left:auto"><span id="topbar-username" class="fz12 text-gray" style="white-space:nowrap">${h(currentUser.name)}</span><button type="button" onclick="gotoPage('notification-center')" title="알림" aria-label="알림${pendingCntInit>0?` — 결재 대기 ${pendingCntInit}건`:""}" style="background:none;border:none;cursor:pointer;font-size:18px;position:relative;padding:2px 4px">${pendingCntInit>0?`<span aria-hidden="true" style="position:absolute;top:-2px;right:-2px;background:#ef4444;color:white;border-radius:8px;font-size:9px;padding:1px 4px;font-weight:700">${pendingCntInit}</span><span class="sr-only">결재 대기 ${pendingCntInit}건</span>`:""}<span aria-hidden="true">🔔</span></button><button id="topbar-logout-btn" type="button" class="btn btn-secondary btn-sm" onclick="logout()" style="min-height:0">로그아웃</button></div></div><div id="cat-nav"></div><div id="attend-bar"></div><div id="content"></div></div>
+  app.innerHTML=`<div id="sidebar"></div><div id="main">${_demoBannerHtml}<div id="topbar"><button id="mobile-menu-btn" type="button" onclick="toggleSidebar()" title="메뉴" aria-controls="sidebar" aria-expanded="false" aria-label="메뉴 열기">☰</button><h1 style="font-size:14px;font-weight:700;color:#1e293b;flex-shrink:0" id="page-title"></h1><button id="fav-toggle-btn" type="button" class="btn btn-secondary btn-sm" onclick="toggleCurrentPageFavorite()" style="min-height:0;display:none;flex-shrink:0" aria-pressed="false">☆ 즐겨찾기</button>${searchBoxHtml}<div class="flex items-c gap2" style="flex-shrink:0;margin-left:auto"><span id="topbar-username" class="fz12 text-gray" style="white-space:nowrap">${h(currentUser.name)}</span><button type="button" onclick="gotoPage('notification-center')" title="알림" aria-label="알림${pendingCntInit>0?` — 결재 대기 ${pendingCntInit}건`:""}" style="background:none;border:none;cursor:pointer;font-size:18px;position:relative;padding:2px 4px">${pendingCntInit>0?`<span aria-hidden="true" style="position:absolute;top:-2px;right:-2px;background:#ef4444;color:white;border-radius:8px;font-size:9px;padding:1px 4px;font-weight:700">${pendingCntInit}</span><span class="sr-only">결재 대기 ${pendingCntInit}건</span>`:""}<span aria-hidden="true">🔔</span></button><button id="topbar-logout-btn" type="button" class="btn btn-secondary btn-sm" onclick="logout()" style="min-height:0">로그아웃</button></div></div><div id="cat-nav"></div><div id="attend-bar"></div><div id="content"></div></div>
 ${EVAL_ONLY_MODE?"":`<nav id="mobile-tab-nav"><div class="tab-items">
   <button type="button" class="tab-item" onclick="gotoPage('dashboard')" id="mtab-dashboard" aria-label="홈"><span class="ti" aria-hidden="true">🏠</span><span>홈</span></button>
   <button type="button" class="tab-item" onclick="gotoPage('attendance')" id="mtab-attendance" aria-label="근태"><span class="ti" aria-hidden="true">📅</span><span>근태</span></button>
@@ -7794,6 +7825,46 @@ function _bigCatForPage(pageId){
   if(pageId&&pageId.startsWith("cat:"))return BIG_CATEGORIES.find(c=>c.key===pageId.slice(4));
   const g=_groupForPage(pageId);
   return g?_bigCatForGroup(g):null;
+}
+// ── 즐겨찾기 메뉴 ──
+// 개인 화면 편의 설정이라 서버에 저장하지 않고 이 브라우저에만 둔다(사용자·회사별 키).
+// 목록은 권한 필터를 거친 보이는 메뉴(visible) 안에서만 그리므로, 권한이 바뀌어 더 이상
+// 볼 수 없는 메뉴는 목록에서 조용히 빠진다. 저장소 접근 실패는 업무에 영향을 주지 않는다.
+const FAVORITE_MENU_MAX=10;
+function _favoriteStorageKey(){
+  return `hr_fav_menus_v1:${_cachedCompanyCode||""}:${currentUser?.id??""}`;
+}
+function getFavoriteMenus(){
+  try{
+    const v=JSON.parse(localStorage.getItem(_favoriteStorageKey())||"[]");
+    return Array.isArray(v)?v.filter(x=>typeof x==="string").slice(0,FAVORITE_MENU_MAX):[];
+  }catch(e){return [];}
+}
+function _saveFavoriteMenus(list){
+  try{localStorage.setItem(_favoriteStorageKey(),JSON.stringify(list.slice(0,FAVORITE_MENU_MAX)));}catch(e){}
+}
+function _favoriteMenuItems(visible){
+  return getFavoriteMenus().map(id=>visible.find(m=>m.id===id&&m.type!=="sep")).filter(Boolean);
+}
+// 상단 버튼은 현재 화면이 사이드바에 보이는 메뉴일 때만 나타난다(대분류 드릴·상세 화면 제외).
+function _refreshFavoriteToggle(visible){
+  if(EVAL_ONLY_MODE)return;
+  const btn=$("#fav-toggle-btn");if(!btn)return;
+  const canFav=visible.some(m=>m.id===currentPage&&m.type!=="sep");
+  const on=canFav&&getFavoriteMenus().includes(currentPage);
+  btn.style.display=canFav?"":"none";
+  btn.textContent=on?"★ 즐겨찾기 해제":"☆ 즐겨찾기";
+  btn.setAttribute("aria-pressed",on?"true":"false");
+}
+function toggleCurrentPageFavorite(){
+  const list=getFavoriteMenus();
+  if(list.includes(currentPage)){
+    _saveFavoriteMenus(list.filter(x=>x!==currentPage));
+  }else{
+    if(list.length>=FAVORITE_MENU_MAX){showToast(`즐겨찾기는 최대 ${FAVORITE_MENU_MAX}개까지 추가할 수 있습니다.`,"error");return;}
+    _saveFavoriteMenus([...list,currentPage]);
+  }
+  renderSidebar();
 }
 function renderSidebar(){
   const stage=settings.stage;
@@ -8060,7 +8131,12 @@ function renderSidebar(){
   });
   // 대분류 내비게이션: 대분류 선택 시 좌측 메뉴가 해당 대분류의 중분류 목록으로 전환되고,
   // 중분류를 클릭하면 그 아래에 소분류가 펼쳐지는 드릴다운 구조
+  _refreshFavoriteToggle(visible);
   let navHtml="";
+  const favItems=_favoriteMenuItems(visible);
+  if(favItems.length&&!EVAL_ONLY_MODE){
+    navHtml+=`<div class="sb-sec"><span>⭐ 즐겨찾기</span></div>`+favItems.map(m=>`<button class="sb-btn sb-leaf${_activeMenuPage()===m.id?" active":""}" onclick="gotoPage('${m.id}')"><span class="si">${m.icon}</span><span style="flex:1;text-align:left;font-size:12px">${h(m.label)}</span></button>`).join("");
+  }
   const dashItem=visible.find(m=>m.id==="dashboard");
   if(dashItem){
     navHtml+=`<button class="sb-btn${currentPage==="dashboard"&&!_sbDrillCat?" active":""}" onclick="_sbDrillCat=null;_sbExpandedGroup=null;gotoPage('dashboard')"><span class="si">${dashItem.icon}</span><span class="sb-cat-label" style="flex:1;text-align:left">${dashItem.label}</span></button>`;
@@ -15108,6 +15184,7 @@ function renderSettingsMain(){
       <button class="btn btn-primary btn-sm" onclick="_saveSettingsMain()">💾 변경사항 저장</button>
     </div>
   </div></div>`:""}
+  ${renderLoginEmailOtpCard()}
   <div class="card"><div class="card-head">
     <h3>📊 KPI 평가 운영 단계</h3>
     <div class="flex items-c gap2"><label class="fl" style="margin-bottom:0;white-space:nowrap">평가 연도</label><select class="fc" style="width:110px" onchange="setEvalYear(Number(this.value))">${yrs.map(y=>`<option value="${y}"${settings.evalYear===y?" selected":""}>${y}년</option>`).join("")}</select></div>
@@ -28421,6 +28498,37 @@ async function setLeavePromoMail(enabled){
   const saved=["saved","merged","partial","queued"].includes(r?.status);
   showToast(saved?(enabled?"연차 촉진 안내 메일을 켰습니다.":"연차 촉진 안내 메일을 껐습니다."):"설정 저장에 실패했습니다. 다시 시도해주세요.",saved?"success":"error");
   renderLeaveManagementPage();
+}
+// 로그인 이메일 인증 코드(2차 인증, 회사 전체 설정). 켜면 TOTP를 쓰지 않는 직원은
+// 비밀번호 확인 뒤 등록된 이메일로 받은 6자리 코드를 입력해야 로그인된다.
+function renderLoginEmailOtpCard(){
+  const on=settings.loginEmailOtp?.enabled===true;
+  return`<div class="card" style="margin-bottom:12px"><div class="card-body" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <div style="flex:1;min-width:220px"><div class="fw7">🔐 이메일 인증 코드 로그인</div>
+    <div class="fz12 text-gray" style="margin-top:4px">켜면 비밀번호가 맞은 직원에게 등록된 이메일로 6자리 인증 코드를 보내고, 코드를 입력해야 로그인됩니다(코드 5분 유효, 5회 입력 제한, 1분마다 재발송 가능). 2단계 인증(앱 코드)을 쓰는 직원에게는 적용되지 않습니다. 메일 서버(SMTP) 설정이 필요합니다.</div></div>
+    <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" ${on?"checked":""} onchange="setLoginEmailOtp(this.checked)"> <span class="fw7">${on?"사용 중":"사용 안 함"}</span></label>
+  </div></div>`;
+}
+async function setLoginEmailOtp(enabled){
+  if(enabled){
+    // 메일이 없거나 이 관리자 본인에게 메일을 보낼 수 없으면 켜지 않는다 — 켜 둔 뒤 메일 설정이
+    // 없으면 아무도 로그인할 수 없고, 관리자도 설정을 끌 수 없게 된다.
+    const st=await serverRequest("GET","/api/mail/status").catch(()=>null);
+    const selfEmail=getEmp(currentUser.id)?.email||"";
+    if(!st?.mail?.configured){
+      showToast("메일 서버(SMTP)를 먼저 설정해야 이메일 인증 코드 로그인을 켤 수 있습니다.","error");
+      renderSettingsMain();return;
+    }
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(selfEmail)){
+      showToast("본인 이메일이 등록되어 있어야 이메일 인증 코드 로그인을 켤 수 있습니다. 직원 정보에서 이메일을 먼저 입력하세요.","error");
+      renderSettingsMain();return;
+    }
+  }
+  settings.loginEmailOtp={...(settings.loginEmailOtp||{}),enabled:!!enabled};
+  const r=await _doSave(true).catch(()=>null);
+  const saved=["saved","merged","partial","queued"].includes(r?.status);
+  showToast(saved?(enabled?"이메일 인증 코드 로그인을 켰습니다.":"이메일 인증 코드 로그인을 껐습니다."):"설정 저장에 실패했습니다. 다시 시도해주세요.",saved?"success":"error");
+  renderSettingsMain();
 }
 function renderLeaveManagementPage(){
   const c=$("#content");

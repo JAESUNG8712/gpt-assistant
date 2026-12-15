@@ -23,6 +23,7 @@ const { saveRejectInfo, snapshotIntendedRecord, findSilentRejections } = require
 const { computeStockValuation, computeLocationValuation } = require("./lib/stock-valuation");
 const mailer = require("./lib/mailer");
 const retention = require("./lib/retention");
+const emailOtp = require("./lib/email-otp");
 const PayslipCalc = require("./public/payslip-calc.js");
 const { renderPayslipPdf } = require("./lib/payslip-pdf");
 const { retryDelays, nextOutboxState, SENDING_LEASE_MS, ownsOutboxClaim } = require("./lib/webhook-outbox");
@@ -5634,6 +5635,62 @@ function _maskedLoginIdForAudit(loginId) {
   return `${value.slice(0, Math.min(2, value.length))}${"*".repeat(Math.max(3, value.length - 2))}`;
 }
 
+// 이메일 인증 코드 2차 인증(회사 설정 settings.loginEmailOtp.enabled). TOTP 2단계 인증을
+// 쓰는 직원에게는 적용하지 않는다(그쪽이 우선). 코드 발급·확인 상태는 메모리에만 둔다
+// (lib/email-otp.js 주석 참고).
+const _loginEmailOtp = emailOtp.createEmailOtpStore({ secret: SESSION_SECRET });
+const LOGIN_EMAIL_OTP_SUBJECT = "[인사시스템] 로그인 인증 코드";
+
+// 비밀번호 검증이 끝난 뒤 호출된다. 응답을 이미 보냈으면 true, 로그인을 계속 진행하면 false.
+async function _handleLoginEmailOtp(req, res, { companyId, loginId, employee }) {
+  const stored = await loadData(companyId);
+  if (stored.settings?.loginEmailOtp?.enabled !== true) return false;
+  // 비밀번호가 맞았다는 사실은 성공으로 센다(TOTP 단계와 같은 기준). 코드 확인 실패만
+  // 아래에서 loginOk=false로 두어 브루트포스 카운터에 들어가게 한다.
+  res.locals.loginOk = true;
+  const { emailChallengeId, emailCode } = req.body || {};
+
+  if (emailChallengeId && emailCode) {
+    const v = _loginEmailOtp.verify(emailChallengeId, { companyId, empId: employee.id }, emailCode);
+    if (v.ok) return false;
+    res.locals.loginOk = false;
+    await _recordLoginActivity({ companyId, loginId, employee, action: "login_otp_failed", detail: "이메일 인증 코드 확인 실패" });
+    if (v.reason === "INVALID") {
+      res.json({ ok: false, requireEmailOtp: true, emailChallengeId, message: `인증 코드가 올바르지 않습니다. 남은 기회 ${v.attemptsLeft}번.` }); return true;
+    }
+    res.json({ ok: false, requireEmailOtp: true, message: "인증 코드가 만료되었거나 입력 횟수를 넘었습니다. 코드를 다시 받으세요." }); return true;
+  }
+
+  if (!mailer.getMailConfig().configured) {
+    res.json({ ok: false, code: "EMAIL_OTP_UNAVAILABLE", message: "메일 서버가 설정되지 않아 인증 코드를 보낼 수 없습니다. 관리자에게 문의하세요." }); return true;
+  }
+  if (!mailer.isValidEmail(employee.email)) {
+    res.json({ ok: false, code: "EMAIL_OTP_NO_ADDRESS", message: "등록된 이메일이 없어 인증 코드를 보낼 수 없습니다. 관리자에게 문의하세요." }); return true;
+  }
+  let issued;
+  try {
+    issued = _loginEmailOtp.issue({ companyId, empId: employee.id });
+  } catch (e) {
+    if (e.code === "EMAIL_OTP_COOLDOWN") {
+      res.json({ ok: false, code: e.code, message: "인증 코드는 잠시 후 다시 받을 수 있습니다." }); return true;
+    }
+    throw e;
+  }
+  try {
+    await mailer.sendMail({
+      to: employee.email,
+      subject: LOGIN_EMAIL_OTP_SUBJECT,
+      text: `${employee.name || "회원"}님, 로그인 인증 코드는 ${issued.code} 입니다.\n\n코드는 5분 동안만 유효합니다.\n본인이 로그인을 시도하지 않았다면 이 메일을 무시하고 비밀번호를 바꾸세요.`,
+    });
+  } catch {
+    _loginEmailOtp.cancel(issued.challengeId);
+    res.json({ ok: false, code: "EMAIL_OTP_SEND_FAILED", message: "인증 코드 메일을 보내지 못했습니다. 잠시 후 다시 시도하세요." }); return true;
+  }
+  await _recordLoginActivity({ companyId, loginId, employee, action: "login_email_otp_sent", detail: "이메일 인증 코드 발송" });
+  res.json({ ok: false, requireEmailOtp: true, emailChallengeId: issued.challengeId, message: `${emailOtp.maskEmail(employee.email)} 주소로 인증 코드를 보냈습니다.` });
+  return true;
+}
+
 async function _recordLoginActivity({ companyId = null, loginId = "", employee = null, action, detail }) {
   // 잘못된 회사 코드는 어느 회사의 감사 로그에도 섞지 않는다. JSON 파일 모드는 단일 회사라
   // companyId가 원래 null인 것이 정상이다.
@@ -5688,6 +5745,8 @@ app.post("/login", loginLimiter, async (req, res) => {
         return res.json({ ok: false, requireOtp: true, message: "인증 코드가 올바르지 않습니다." });
       }
     }
+    // TOTP를 쓰지 않는 직원에게만, 회사가 이메일 인증 코드를 켰을 때 추가 단계를 거친다.
+    if (!employee.twoFactorEnabled && await _handleLoginEmailOtp(req, res, { companyId, loginId, employee })) return;
     // 서버가 실제로 검증한 계정 정보로만 토큰을 발급한다(클라이언트가 보낸 role은 무시).
     // authVersion을 함께 실어 매 요청마다 authenticate()가 "그 사이 role/pw/active가
     // 바뀌지 않았는지" 대조할 수 있게 한다(P0-5, _nextAuthVersion 주석 참고).
