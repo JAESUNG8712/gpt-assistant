@@ -25,6 +25,7 @@ const mailer = require("./lib/mailer");
 const retention = require("./lib/retention");
 const emailOtp = require("./lib/email-otp");
 const PayslipCalc = require("./public/payslip-calc.js");
+const CompScoring = require("./public/comp-scoring.js");
 const { renderPayslipPdf } = require("./lib/payslip-pdf");
 const { retryDelays, nextOutboxState, SENDING_LEASE_MS, ownsOutboxClaim } = require("./lib/webhook-outbox");
 const { trackedFields, takePreImage, diffRevisions, KEEP_PER_RECORD, capSnapshot, EMPLOYEE_AUTH_FIELDS } = require("./lib/record-revisions");
@@ -6745,6 +6746,16 @@ function _isDemoMarkedEmployee(e) {
 //  1) 켜는 순간에는 활성 관리자 전원이 2단계 인증(TOTP)을 써야 한다.
 //  2) 켜 둔 동안에는 관리자의 TOTP를 새로 해제하거나, TOTP 없이 관리자를 새로 추가하지 못한다.
 // 이미 TOTP가 없던 관리자는 건드리지 않는다 — 기존 상태 때문에 모든 저장이 막히는 일을 피하기 위해서다.
+// 다면평가 그룹별 반영 비율(settings.compGroupWeights)은 있으면 합계 100의 올바른 형식이어야 한다.
+// 잘못된 값은 점수 계산에서 조용히 균등 평균으로 바뀌므로, 저장 시점에 거부해 드러내게 한다.
+function _assertCompGroupWeights(nextData) {
+  const raw = nextData?.settings?.compGroupWeights;
+  if (raw === undefined || raw === null) return;
+  if (!CompScoring.normalizeWeights(raw)) {
+    throw httpError(409, "COMP_GROUP_WEIGHTS_INVALID", "다면평가 반영 비율은 본인·팀 동료·팀 동료 외·상사·구성원 각각 0~100이고 합계가 100%여야 합니다.");
+  }
+}
+
 function _assertLoginEmailOtpAdminGate(stored, nextData) {
   if (nextData?.settings?.loginEmailOtp?.enabled !== true) return;
   const wasOn = stored?.settings?.loginEmailOtp?.enabled === true;
@@ -6912,6 +6923,7 @@ app.post("/save", async (req, res) => {
       // 클라이언트가 직접 보낸 요청과 병합을 거친 요청 양쪽 모두 동일하게 걸린다.
       rejectDemoDataForProduction(finalData);
       _assertLoginEmailOtpAdminGate(await getServerData(), finalData);
+      _assertCompGroupWeights(finalData);
       // 회사가 꺼둔 모듈의 컬렉션은 이 요청에 실려왔어도 저장하지 않는다(admin 포함 예외
       // 없음 — _revertDisabledFeatureFields 정의부 주석 참고). smartMerge/
       // preserveServerOwnedStateForNonAdmin 이후, _persistDataLocked 진입 직전에 적용해

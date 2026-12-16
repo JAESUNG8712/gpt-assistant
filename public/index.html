@@ -634,6 +634,7 @@ button,a,[role=button]{touch-action:manipulation}
 <div id="sidebar-overlay" onclick="closeSidebar()" aria-hidden="true"></div>
 <div id="app"></div>
 <script src="/payslip-calc.js"></script>
+<script src="/comp-scoring.js"></script>
 <script>
 // ============================================================================
 // 목차 — 인사평가·인사·회계·ERP·전자결재 통합 시스템(HR/KPI/ERP SPA) 클라이언트
@@ -3110,7 +3111,8 @@ function _autoTransitionCompEvaluators(empId,oldDept,oldTeam){
   compSessions=compSessions.map(s=>s.id===session.id?{...s,evaluatorIds:newEvaluators.map(e=>e.id),transferFlagged:false,transferNote:"",updatedAt:new Date().toISOString()}:s);
 }
 function getMyCompSessions(evaluatorId,year){
-  return compSessions.filter(s=>s.year===year&&s.status==="open"&&s.evaluatorIds.includes(evaluatorId)&&!compResponses.find(r=>r.sessionId===s.id&&r.evaluatorId===evaluatorId));
+  if(isCompYearClosed(year))return[];
+  return compSessions.filter(s=>s.year===year&&s.status==="open"&&(s.evaluatorIds.includes(evaluatorId)||(settings.compSelfEvalEnabled&&String(s.targetId)===String(evaluatorId)))&&!compResponses.find(r=>r.sessionId===s.id&&r.evaluatorId===evaluatorId));
 }
 function calcCompScore(sessionId){
   const session=compSessions.find(s=>s.id===sessionId);if(!session)return null;
@@ -3118,33 +3120,115 @@ function calcCompScore(sessionId){
   if(!responses.length)return null;
   const target=getEmp(session.targetId);
   const items=session.type==="leadership"?lsEvalItems():compEvalItems();
-  const avgAnswers={};
-  items.forEach(item=>{
-    const scores=responses.map(r=>r.answers?.[item.id]).filter(s=>s!=null&&s>0);
-    avgAnswers[item.id]=scores.length?scores.reduce((a,b)=>a+b,0)/scores.length:0;
-  });
+  // 본인 응답은 반영 비율이 0%(기본)이면 점수에 들어가지 않는다. 비율이 있으면 그룹별로 합산.
+  const sw=compGroupWeightsSetting();
+  const usesSelf=sw?Number(sw.self||0)>0:false;
+  const grouped=responses.map(r=>({group:CompScoring.groupOf(getEmp(r.evaluatorId),target,r.evaluatorId,session.targetId),answers:r.answers}));
+  if(!grouped.some(g=>g.group!=="self"||usesSelf))return null;
+  const {itemAvgs:avgAnswers}=CompScoring.itemAverages(grouped,items,sw);
   if(session.type==="leadership"){
     const total=Object.values(avgAnswers).reduce((a,b)=>a+b,0);
     return Math.round(total/items.length*20);
   }
-  const w=getCompWeights(target);
-  let valueScore=0,bizScore=0,leaderScore=0,valueCnt=0,bizCnt=0,leaderCnt=0;
-  items.forEach(item=>{
-    const s=avgAnswers[item.id]||0;
-    if(item.cat==="가치역량"){valueScore+=s;valueCnt++;}
-    else if(item.cat&&item.cat.includes("리더십")){leaderScore+=s;leaderCnt++;}
-    // 업무역량 또는 회사가 직접 추가한 그 외 모든 카테고리(예: 태도·조직문화, 안전및규정준수 등)는
-    // 전부 '업무역량(biz)' 가중치 버킷에 합산한다 — 새 카테고리를 추가해도 무가중치(0점 반영)로
-    // 조용히 누락되지 않도록 하는 안전한 폴백(기존 3개 기본 카테고리 동작은 완전히 동일하게 유지됨).
-    else{bizScore+=s;bizCnt++;}
-  });
-  const vAvg=valueCnt?valueScore/valueCnt:0;
-  const bAvg=bizCnt?bizScore/bizCnt:0;
-  const lAvg=leaderCnt?leaderScore/leaderCnt:0;
-  const weighted=(vAvg*(w.value||0)+bAvg*(w.biz||0)+lAvg*(w.leader||0))/100*20;
-  return Math.round(weighted*5);
+  return CompScoring.categoryScore(items,avgAnswers,getCompWeights(target));
 }
 
+
+// ── 다면평가 마감·반영 설정 ──────────────────────────────────────────────
+// 마감(확정)하면 점수·등급이 고정되고 결과가 공개된다. 마감 해제는 사유를 남겨야 한다.
+// 설정(settings)은 관리자만 쓸 수 있으므로 마감 상태도 서버가 관리자 외 변경을 되돌린다.
+function compGroupWeightsSetting(){return settings.compGroupWeights||null;}
+function isCompYearClosed(year){return !!(settings.compEvalClosedYears||{})[String(year)];}
+function _compPendingEvalCount(year){
+  return compSessions.filter(s=>String(s.year)===String(year)).reduce((n,s)=>{
+    const need=(s.evaluatorIds||[]).length;
+    const got=new Set(compResponses.filter(r=>r.sessionId===s.id&&r.submittedAt).map(r=>String(r.evaluatorId))).size;
+    return n+(got<need?1:0);
+  },0);
+}
+function _compAppendLog(entry){
+  settings.compEvalLog=[...(settings.compEvalLog||[]),{id:genId(),...entry}].slice(-200);
+}
+function renderCompYearClosureCard(year){
+  const closed=settings.compEvalClosedYears?.[String(year)];
+  const sw=compGroupWeightsSetting()||{};
+  const logs=(settings.compEvalLog||[]).filter(l=>String(l.year)===String(year)).slice(-3).reverse();
+  const groupLabels=CompScoring.GROUP_LABELS;
+  return `<div class="card mb3"><div class="card-head"><h3>${year}년 다면평가 마감·반영 설정
+      ${closed?'<span class="badge bg-red" style="margin-left:6px">마감됨</span>':'<span class="badge bg-green" style="margin-left:6px">진행 중</span>'}</h3>
+    <div class="flex gap2 wrap">
+      ${closed?`<button class="btn btn-danger btn-sm" onclick="openCompReopenModal(${year})">🔓 마감 해제</button>`
+              :`<button class="btn btn-primary btn-sm" onclick="closeCompYear(${year})">🔒 마감(확정)</button>`}
+    </div></div>
+    <div class="p-m">
+      <div class="fz12 text-gray mb2">평가자 그룹별 반영 비율(합계 100%). 비워 두면 본인을 제외한 균등 평균을 씁니다. 본인 평가는 비율이 0%면 점수에 들어가지 않습니다.</div>
+      <div class="flex gap2 wrap">
+        ${["self","team","crossTeam","boss"].map(g=>`<label class="fl" style="margin:0">${groupLabels[g]} <input class="fc" id="cgw-${g}" type="number" min="0" max="100" style="width:70px" value="${Number(sw[g]||0)||""}" oninput="_compWeightSumView()"> %</label>`).join("")}
+        <span id="cgw-sum" class="fz12 fw6 ${Object.values(sw).reduce((a,b)=>a+Number(b||0),0)===100||!Object.keys(sw).length?"text-green":"text-red"}" style="align-self:center">합계 ${Object.keys(sw).length?Object.values(sw).reduce((a,b)=>a+Number(b||0),0):0}%</span>
+      </div>
+      <label class="fz12 mt2" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="cgw-selfenable" ${settings.compSelfEvalEnabled?"checked":""}> 본인 평가 단계 사용(본인 응답은 다른 사람에게 보이지 않음)</label>
+      <div class="mt2"><button class="btn btn-indigo btn-sm" onclick="saveCompGroupWeights()">반영 설정 저장</button></div>
+      ${logs.length?`<div class="fz11 text-gray mt3">${logs.map(l=>`${h(String(l.at||"").slice(0,10))} · ${l.action==="close"?"마감":"마감 해제"} · ${h(l.byName||"")}${l.reason?` — ${h(l.reason)}`:""}`).join("<br>")}</div>`:""}
+    </div></div>`;
+}
+function _compWeightSumView(){
+  const vals=["self","team","crossTeam","boss"].map(g=>Number(document.getElementById("cgw-"+g)?.value||0));
+  const sum=vals.reduce((a,b)=>a+b,0);
+  const el=document.getElementById("cgw-sum");
+  if(el){el.textContent=`합계 ${sum}%`;el.className=`fz12 fw6 ${Math.abs(sum-100)<0.01||sum===0?"text-green":"text-red"}`;el.style.alignSelf="center";}
+}
+function saveCompGroupWeights(){
+  if(currentUser.role!=="admin"){showToast("관리자만 설정할 수 있습니다.","error");return;}
+  const vals={};["self","team","crossTeam","boss"].forEach(g=>{vals[g]=Number(document.getElementById("cgw-"+g)?.value||0);});
+  const any=Object.values(vals).some(v=>v>0);
+  const sum=Object.values(vals).reduce((a,b)=>a+b,0);
+  if(any&&Math.abs(sum-100)>0.01){showToast(`반영 비율의 합계는 100%여야 합니다 (현재 ${sum}%).`,"error");return;}
+  settings.compGroupWeights=any?vals:null;
+  settings.compSelfEvalEnabled=!!document.getElementById("cgw-selfenable")?.checked;
+  _doSave(true);
+  showToast("다면평가 반영 설정을 저장했습니다.","success");
+  renderCompEval();
+}
+async function closeCompYear(year){
+  if(currentUser.role!=="admin"){showToast("관리자만 마감할 수 있습니다.","error");return;}
+  if(isCompYearClosed(year)){showToast("이미 마감된 연도입니다.","error");return;}
+  const pending=_compPendingEvalCount(year);
+  const ok=await askConfirmModal({
+    title:`${year}년 다면평가 마감`,
+    message:"마감하면 현재 점수로 등급을 배분해 확정하고 결과를 공개합니다. 마감 후에는 등급 조정과 평가 제출이 잠기며, 다시 바꾸려면 사유를 남기고 마감을 해제해야 합니다.",
+    impacts:["점수와 등급이 고정됩니다.","직원은 자기 결과를 볼 수 있게 됩니다."],
+    warnings:pending?[`아직 제출되지 않은 평가가 ${pending}건 있습니다. 마감하면 그 평가는 반영되지 않습니다.`]:[],
+    danger:true
+  });
+  if(!ok)return;
+  calcCompGradesForAll(year);
+  const at=new Date().toISOString();
+  settings.compEvalClosedYears={...(settings.compEvalClosedYears||{}),[String(year)]:{closedAt:at,closedBy:currentUser.id,closedByName:currentUser.name}};
+  _compAppendLog({year:String(year),action:"close",by:currentUser.id,byName:currentUser.name,at});
+  _doSave(true);
+  showToast(`${year}년 다면평가를 마감했습니다.`,"success");
+  renderCompEval();
+}
+function openCompReopenModal(year){
+  if(currentUser.role!=="admin"){showToast("관리자만 마감을 해제할 수 있습니다.","error");return;}
+  showModal(`<section class="modal modal-sm"><div class="modal-head"><h2>${year}년 마감 해제</h2><button class="modal-close" onclick="closeModal()">×</button></div>
+    <div class="modal-body"><div class="fz12 mb2">마감을 풀면 등급 조정과 평가 제출이 다시 가능해집니다. 해제 사유를 반드시 남기세요.</div>
+    <textarea id="cmp-reopen-reason" class="fc" rows="3" placeholder="예: 평가자 누락 확인 후 등급 재조정 필요"></textarea></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">취소</button><button class="btn btn-danger" onclick="reopenCompYear(${year})">마감 해제</button></div></section>`);
+}
+function reopenCompYear(year){
+  if(currentUser.role!=="admin")return;
+  const reason=document.getElementById("cmp-reopen-reason")?.value.trim();
+  if(!reason){showToast("해제 사유를 입력하세요.","error");return;}
+  const next={...(settings.compEvalClosedYears||{})};delete next[String(year)];
+  settings.compEvalClosedYears=next;
+  const at=new Date().toISOString();
+  _compAppendLog({year:String(year),action:"reopen",reason,by:currentUser.id,byName:currentUser.name,at});
+  closeModal();
+  _doSave(true);
+  showToast(`${year}년 마감을 해제했습니다.`,"success");
+  renderCompEval();
+}
 
 // 가감점(상벌점, Epic C) 합계 — 상대평가 순위를 매기기 전(calcEmpFinalScore/
 // calcCompGradesForAll)에 raw score에 그대로 더해진다. 삭제된(tombstone) 항목은
@@ -3838,6 +3922,7 @@ function renderCompEval(){
     <select class="fc" style="width:110px" onchange="compSelYear=Number(this.value);renderCompEval()">${yr_opts.map(y=>`<option value="${y}"${year===y?" selected":""}>${y}년</option>`).join("")}</select>
   </div>
   <div class="tabs comp-tab-row">${tabs.map(t=>`<button class="tab-btn${compTab===t.id?" active":""}" onclick="compTab='${t.id}';renderCompEval()">${t.label}</button>`).join("")}</div>
+  ${isAdmin?renderCompYearClosureCard(year):""}
   <div id="comp-content"></div>`;
   if(compTab==="overview")renderCompOverview(u,year);
   else if(compTab==="evaluate")renderCompEvaluate(u,year);
@@ -3954,7 +4039,7 @@ function renderCompEvaluate(u,year){
   const navBtns=pending.map(s=>{const t=getEmp(s.targetId);return`<button class="btn ${s.id===session.id?"btn-primary":"btn-secondary"} btn-sm" onclick="compSelSessionId=${s.id};renderCompEval()">${h(t?.name||"?")}</button>`;}).join("");
   el.innerHTML=`<div class="flex gap2 mb3 wrap">${navBtns}</div>
   <div class="card">
-    <div class="card-head"><h3>평가 대상: ${h(target?.name||"-")} <span class="fz12 fw6 text-gray">${h(target?.dept||"")} / ${h(target?.team||"")} · ${h(target?.rank||"")}</span></h3>
+    <div class="card-head"><h3>평가 대상: ${String(session.targetId)===String(u.id)?"본인 (자기 평가)":h(target?.name||"-")} <span class="fz12 fw6 text-gray">${h(target?.dept||"")} / ${h(target?.team||"")} · ${h(target?.rank||"")}</span></h3>
       <span class="badge bg-${session.type==="leadership"?"indigo":"green"}">${session.type==="leadership"?"리더십 평가":"역량 평가"}</span>
     </div>
     <div class="info-note" style="margin:10px 16px;border-radius:8px">📌 각 항목을 1~5점으로 평가하세요. (1: 매우 낮음 / 3: 보통 / 5: 매우 높음)</div>
@@ -3986,6 +4071,7 @@ function setCompScore(sessionId,qId,score){
 }
 function submitCompResponse(sessionId){
   const session=compSessions.find(s=>s.id===sessionId);if(!session)return;
+  if(isCompYearClosed(session.year)){showToast("마감된 연도는 평가를 제출할 수 없습니다.","error");return;}
   const isLs=session.type==="leadership";
   if(isLs&&!isLeadershipEvalOpen()&&settings.leadershipEvalStart){showToast("리더십 평가 기간이 아닙니다.","error");return;}
   if(!isLs&&!isCompEvalOpen()&&settings.compEvalStart){showToast("역량 평가 기간이 아닙니다.","error");return;}
@@ -4099,18 +4185,19 @@ function dlEvalReport(year){
 }
 function renderCompResults(u,year){
   const el=$("#comp-content");if(!el)return;
+  if(u.role!=="admin"&&!isCompYearClosed(year)){el.innerHTML=`<div class="card"><div class="p-empty">평가 결과는 인사팀이 이 연도를 마감한 뒤 공개됩니다.</div></div>`;return;}
   // Show results for sessions user can see
   let viewSessions=[];
   if(u.role==="admin")viewSessions=compSessions.filter(s=>s.year===year);
   else if(u.role==="director")viewSessions=compSessions.filter(s=>s.year===year&&(s.targetId===u.id||employees.find(e=>e.id===s.targetId&&e.dept===u.dept)));
   else if(u.role==="leader")viewSessions=compSessions.filter(s=>s.year===year&&(s.targetId===u.id||employees.find(e=>e.id===s.targetId&&e.dept===u.dept&&e.team===u.team)));
-  else viewSessions=compSessions.filter(s=>s.year===year&&s.targetId===u.id&&s.status==="closed");
+  else viewSessions=compSessions.filter(s=>s.year===year&&s.targetId===u.id);
   if(!viewSessions.length){el.innerHTML=`<div class="card"><div class="p-empty">조회 가능한 평가 결과가 없습니다.</div></div>`;return;}
   el.innerHTML=viewSessions.map(session=>{
     const target=getEmp(session.targetId);
     const responses=compResponses.filter(r=>r.sessionId===session.id&&r.submittedAt);
     const total=session.evaluatorIds.length;
-    const score=calcCompScore(session.id);
+    const score=isCompYearClosed(year)?(getCompGradeResult(session.targetId,year)?.score??calcCompScore(session.id)):calcCompScore(session.id);
     const canViewDetail=(u.role==="admin"||u.role==="director"||(u.role==="leader"&&session.targetId===u.id));
     return`<div class="card"><div class="card-head">
       <div><strong>${h(target?.name||"-")}</strong><span class="text-gray fz12" style="margin-left:8px">${h(target?.dept||"")} / ${h(target?.rank||"")}</span></div>
@@ -11977,6 +12064,7 @@ function renderDataManagementPage(){
 // ==================== COMP GRADE CALC & VIEW ====================
 function calcCompGradesForAll(year){
   if(!year)year=settings.compEvalYear;
+  if(isCompYearClosed(year))return; // 마감되면 점수·등급을 고정한다
   const allTargets=employees.filter(e=>e.active&&e.role!=="admin");
   allTargets.forEach(target=>{
     const session=compSessions.find(s=>s.targetId===target.id&&s.year===year);
@@ -12010,6 +12098,7 @@ function calcCompGradesForAll(year){
 }
 function assignCompPoolGrades(pool,ratios,dept,year,poolName){
   if(!pool||!pool.length)return;
+  if(isCompYearClosed(year))return;
   const scored=pool.map(e=>{const cg=compGradeResults[e.id]?.[year];return{emp:e,score:cg?.score||0};}).sort((a,b)=>b.score-a.score);
   const total=scored.length;let idx=0;
   ratios.forEach((ratio,ri)=>{
@@ -12029,6 +12118,7 @@ function getCompGradeResult(empId,year){
   return (compGradeResults[empId]||{})[year]||null;
 }
 function adjustCompGrade(empId,year,newGrade,reason){
+  if(isCompYearClosed(year)){showToast("마감된 연도는 등급을 조정할 수 없습니다. 마감을 해제한 뒤 조정하세요.","error");return;}
   const old=getCompGradeResult(empId,year);
   const oldGrade=old?.grade||"-";
   if(!compGradeResults[empId])compGradeResults[empId]={};
