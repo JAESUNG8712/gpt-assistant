@@ -5964,7 +5964,9 @@ app.post("/api/auth/2fa/settings", loginLimiter, async (req, res) => {
       const updatedAt = new Date(Math.max(Date.now(), (Date.parse(current.updatedAt || current.createdAt) || 0) + 1)).toISOString();
       const next = { ...current, twoFactorEnabled: enabled, twoFactorSecret: enabled ? secret : "",
         updatedAt, _rev: (Number(current._rev) || 0) + 1 };
-      await _persistDataLocked({ ...stored, employees: stored.employees.map(e => String(e.id) === String(current.id) ? next : e) },
+      const nextData = { ...stored, employees: stored.employees.map(e => String(e.id) === String(current.id) ? next : e) };
+      _assertLoginEmailOtpAdminGate(stored, nextData);
+      await _persistDataLocked(nextData,
         `auth:2fa:${req.auth.empId}`, companyId, { ...req.auth, [_verifiedTwoFactorChange]: String(current.id) });
       const refreshed = (await loadData(companyId)).employees.find(e => String(e.id) === String(current.id));
       return { ok: true, twoFactorEnabled: !!refreshed.twoFactorEnabled, updatedAt: refreshed.updatedAt, revision: refreshed._rev,
@@ -6738,6 +6740,33 @@ const LEGACY_DEMO_EMPNO_RE = /^DM[^\d]{1,4}\d{2,4}$/i;
 function _isDemoMarkedEmployee(e) {
   return !!(e && (e.source === "demo" || /^DEMO-/i.test(String(e.empNo || "")) || LEGACY_DEMO_EMPNO_RE.test(String(e.empNo || ""))));
 }
+// 이메일 인증 코드 로그인(settings.loginEmailOtp)과 관리자 TOTP의 관계를 서버에서 지킨다.
+// 메일 장애로 이메일 단계가 막혀도 TOTP를 쓰는 관리자는 로그인해서 설정을 끌 수 있어야 하므로,
+//  1) 켜는 순간에는 활성 관리자 전원이 2단계 인증(TOTP)을 써야 한다.
+//  2) 켜 둔 동안에는 관리자의 TOTP를 새로 해제하거나, TOTP 없이 관리자를 새로 추가하지 못한다.
+// 이미 TOTP가 없던 관리자는 건드리지 않는다 — 기존 상태 때문에 모든 저장이 막히는 일을 피하기 위해서다.
+function _assertLoginEmailOtpAdminGate(stored, nextData) {
+  if (nextData?.settings?.loginEmailOtp?.enabled !== true) return;
+  const wasOn = stored?.settings?.loginEmailOtp?.enabled === true;
+  const admins = (nextData.employees || []).filter(e => e && e.role === "admin" && e.active !== false);
+  const lacking = admins.filter(e => !e.twoFactorEnabled);
+  if (!wasOn) {
+    if (lacking.length) {
+      throw httpError(409, "LOGIN_EMAIL_OTP_ADMIN_TOTP_REQUIRED",
+        `이메일 인증 코드 로그인을 켜려면 관리자 전원이 2단계 인증(앱 코드)을 먼저 설정해야 합니다. 설정하지 않은 관리자: ${lacking.map(e => e.name || e.loginId).join(", ")}`);
+    }
+    return;
+  }
+  const storedById = new Map((stored?.employees || []).map(e => [String(e.id), e]));
+  const newlyLacking = lacking.filter(e => {
+    const prev = storedById.get(String(e.id));
+    return !prev || prev.twoFactorEnabled;
+  });
+  if (newlyLacking.length) {
+    throw httpError(409, "LOGIN_EMAIL_OTP_ADMIN_TOTP_REQUIRED",
+      "이메일 인증 코드 로그인이 켜져 있어서 관리자의 2단계 인증을 해제하거나, 2단계 인증 없이 관리자를 추가할 수 없습니다.");
+  }
+}
 function rejectDemoDataForProduction(data) {
   if (process.env.NODE_ENV !== "production" || process.env.ALLOW_DEMO_DATA === "true") return;
   const demoEmployee = (data?.employees || []).find(_isDemoMarkedEmployee);
@@ -6882,6 +6911,7 @@ app.post("/save", async (req, res) => {
       // persist하기 바로 직전에 게이트 — smartMerge()가 이미 끝난 뒤(finalData)라서,
       // 클라이언트가 직접 보낸 요청과 병합을 거친 요청 양쪽 모두 동일하게 걸린다.
       rejectDemoDataForProduction(finalData);
+      _assertLoginEmailOtpAdminGate(await getServerData(), finalData);
       // 회사가 꺼둔 모듈의 컬렉션은 이 요청에 실려왔어도 저장하지 않는다(admin 포함 예외
       // 없음 — _revertDisabledFeatureFields 정의부 주석 참고). smartMerge/
       // preserveServerOwnedStateForNonAdmin 이후, _persistDataLocked 진입 직전에 적용해
@@ -8746,6 +8776,7 @@ app.post("/restore", async (req, res) => {
           const current = await loadData(companyId);
           const plan = buildRestorePlan(snapshotData, current, fields, deleteExtras);
           rejectDemoDataForProduction(plan.dataToPersist);
+          _assertLoginEmailOtpAdminGate(current, plan.dataToPersist);
           if (deleteExtras) await deleteRestoreExtras(client, plan.extrasByField, companyId);
           const persisted = await _persistDataLocked(plan.dataToPersist, restoreActor, companyId, { ...req.auth, _trustedRestore: true }, client);
           if (plan.restoreBudget) {
@@ -8776,6 +8807,7 @@ app.post("/restore", async (req, res) => {
     const { dataToPersist, restoredFields, extrasByField, restoreBudget } = buildRestorePlan(snapshotData, current, fields, deleteExtras);
     // 운영 환경의 더미 스냅샷은 어떤 삭제보다 먼저 거부한다.
     rejectDemoDataForProduction(dataToPersist);
+    _assertLoginEmailOtpAdminGate(current, dataToPersist);
 
     // JSON 파일 모드에서 HR 본문과 budget-data.json은 서로 다른 파일이라 하나의
     // transaction으로 commit할 수 없다. HR 파일 교체 뒤 예산 파일 쓰기가 실패하거나

@@ -3,7 +3,24 @@
 // 메일 서버 미설정·이메일 없음 안내, 일반 직원의 설정 변경 차단.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { startServer, bootstrapAdminAndLogin } = require("./support/start-server");
+
+function base32Decode(v) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const c of v.replace(/=+$/, "")) bits += alphabet.indexOf(c).toString(2).padStart(5, "0");
+  const out = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
+  return Buffer.from(out);
+}
+function totp(secret, t = Date.now()) {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(Math.floor(t / 30000)));
+  const h = crypto.createHmac("sha1", base32Decode(secret)).update(buf).digest();
+  const off = h[h.length - 1] & 0xf;
+  return String((((h[off] & 0x7f) << 24) | (h[off + 1] << 16) | (h[off + 2] << 8) | h[off + 3]) % 1000000).padStart(6, "0");
+}
 const { startMockSmtp, parseMessage } = require("./support/mock-smtp");
 
 const json = (token, method, body) => ({
@@ -23,11 +40,29 @@ async function setup(t, { otpOn, smtpEnv }) {
     { id: "member1", loginId: "member1", pw: "member1-test-pw", name: "일반직원", role: "member", active: true, dept: "영업본부", team: "영업1팀", email: "member1@company.test", menuPerms: {} },
     { id: "member2", loginId: "member2", pw: "member2-test-pw", name: "무메일", role: "member", active: true, dept: "영업본부", team: "영업1팀", menuPerms: {} },
   ];
-  const settings = { ...initial.data.settings, loginEmailOtp: { enabled: otpOn } };
+  // 이메일 인증을 켜려면 관리자 전원이 2단계 인증(TOTP)을 먼저 써야 한다(서버 규칙). 그래서 먼저 TOTP를
+  // 실제 경로로 켜고, 그 다음 설정을 켠다.
+  const settings = { ...initial.data.settings, loginEmailOtp: { enabled: false } };
   const seed = await api("/save", json(boot.token, "POST", { _version: initial.version, data: { ...initial.data, employees, settings } }));
   assert.equal(seed.status, 200);
   const login = (loginId, pw, extra) => api("/login", json(null, "POST", { loginId, pw, ...extra })).then(r => r.json());
-  return { api, login, adminToken: boot.token };
+  let adminToken = boot.token;
+  if (otpOn) {
+    const first = await login("admin1", "admin1-test-pw");
+    const gen = await (await api("/api/auth/2fa/generate-secret", json(first.token, "POST", { loginId: "admin1", pw: "admin1-test-pw" }))).json();
+    const enabled = await (await api("/api/auth/2fa/settings", json(first.token, "POST", {
+      enabled: true, currentPassword: "admin1-test-pw", secret: gen.secret, otp: totp(gen.secret),
+    }))).json();
+    assert.equal(enabled.ok, true, JSON.stringify(enabled));
+    adminToken = enabled.token;
+    const state = await (await api("/data", { headers: { Authorization: `Bearer ${adminToken}` } })).json();
+    const on = await api("/save", json(adminToken, "POST", {
+      _version: state.version,
+      data: { ...state.data, settings: { ...state.data.settings, loginEmailOtp: { enabled: true } } },
+    }));
+    assert.equal(on.status, 200, await on.clone().text());
+  }
+  return { api, login, adminToken };
 }
 
 const mailEnv = smtp => ({ SMTP_HOST: "127.0.0.1", SMTP_PORT: String(smtp.port), SMTP_FROM: "hr@company.test" });
